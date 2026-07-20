@@ -279,6 +279,9 @@ def get_batch(
     """
 
     assert "tokens" in keys
+    prefix_share_enabled = getattr(get_args(), "train_prefix_share", False)
+    if prefix_share_enabled and "prefix_hash" not in keys:
+        keys = [*keys, "prefix_hash"]
     if isinstance(data_iterator, DataIterator):
         batch = data_iterator.get_next(keys)
 
@@ -316,8 +319,45 @@ def get_batch(
     # use 0 as the pad token id should be fine?
     pad_token_id = 0
     pad_size = mpu.get_tensor_model_parallel_world_size() * pad_multiplier
-    # for cp, we need all tokens to calculate logprob
+    # Logical responses remain available for predictor targets and loss metadata.
     batch["unconcat_tokens"] = tokens
+    prefix_share_layout = None
+    if prefix_share_enabled:
+        if qkv_format != "thd" or cp_size != 1 or allgather_cp or use_dynamic_context_parallel:
+            raise RuntimeError("Prefix Share currently requires THD, CP1, and no dynamic/all-gather CP")
+        if getattr(get_args(), "enable_mtp_training", False):
+            raise RuntimeError("Prefix Share phase one does not support MTP")
+        from relax.backends.megatron.prefix_share import build_prefix_groups, compact_prefix_shared_tokens
+        from relax.backends.megatron.prefix_share.materialize import select_prefix_shared_multimodal_inputs
+
+        prefix_hashes = batch.get("prefix_hash")
+        if prefix_hashes is None:
+            raise RuntimeError("Prefix Share training data is missing response-aligned prefix_hash metadata")
+        prefix_groups = build_prefix_groups(
+            prefix_hashes,
+            batch["total_lengths"],
+            batch["response_lengths"],
+        )
+        prefix_share_layout = compact_prefix_shared_tokens(tokens, prefix_groups)
+        batch["prefix_share_predictor_indices"] = prefix_share_layout.predictor_indices
+        batch["prefix_share_stats"] = {
+            "logical_tokens": sum(int(length) for length in batch["total_lengths"]),
+            "physical_tokens": prefix_share_layout.real_token_count,
+            "shared_responses": sum(
+                len(group.response_positions) for group in prefix_groups if len(group.response_positions) > 1
+            ),
+            "logical_prefix_tokens": sum(
+                len(group.response_positions) * group.prefix_length for group in prefix_groups
+            ),
+            "saved_prefix_tokens": sum(
+                (len(group.response_positions) - 1) * group.prefix_length for group in prefix_groups
+            ),
+        }
+        batch["multimodal_train_inputs"] = select_prefix_shared_multimodal_inputs(
+            batch.get("multimodal_train_inputs"), prefix_share_layout
+        )
+        batch.pop("prefix_hash", None)
+        tokens = [prefix_share_layout.physical_tokens]
 
     if qkv_format == "bshd":
         max_seqlen = batch["max_seq_lens"][0]
@@ -423,6 +463,11 @@ def get_batch(
                 tokens = F.pad(tokens, (0, pad), value=pad_token_id)
                 cu_seqlens.append(cu_seqlens[-1] + pad)
 
+            if prefix_share_enabled:
+                # The physical forest is one packed stream. Forest component
+                # boundaries are represented by Prefix Share backend metadata.
+                cu_seqlens = [0, tokens.size(0)]
+
             # thd requires the cu_seqlens to be of the origin length
             cu_seqlens = (
                 torch.tensor(cu_seqlens, dtype=torch.int).to(device_utils.make_current_torch_device()) * cp_size
@@ -447,45 +492,69 @@ def get_batch(
     batch["tokens"] = tokens
     batch["packed_seq_params"] = packed_seq_params
 
+    if prefix_share_enabled:
+        from relax.backends.megatron.prefix_share import PrefixShareBatchMetadata, get_prefix_attention_backend
+
+        backend_name = get_args().train_prefix_share_attention_backend
+        backend = get_prefix_attention_backend(backend_name)
+        attention_metadata = backend.build_metadata(
+            prefix_share_layout,
+            padded_token_count=tokens.size(1),
+            device=tokens.device,
+            process_group=mpu.get_context_parallel_group(),
+        )
+        prefix_share_metadata = PrefixShareBatchMetadata(
+            layout=prefix_share_layout,
+            backend=backend_name,
+            padded_token_count=tokens.size(1),
+            attention=attention_metadata,
+        )
+        packed_seq_params.prefix_share_metadata = prefix_share_metadata
+
     from relax.utils.sft_utils import align_loss_mask_for_sft
 
-    loss_masks: list[torch.Tensor] = []
-    per_sample_loss_masks: list[torch.Tensor] = []
     full_per_sample_loss_masks: list[torch.Tensor] = []
-    for loss_mask, total_length, response_length in zip(
-        batch["loss_masks"], batch["total_lengths"], batch["response_lengths"], strict=True
-    ):
-        if response_length == total_length:
-            loss_mask = align_loss_mask_for_sft(loss_mask)
-            per_sample_loss_masks.append(loss_mask)
-        else:
-            per_sample_loss_masks.append(loss_mask)
-            prompt_length = total_length - response_length
-            loss_mask = F.pad(loss_mask, (prompt_length - 1, 1), value=0)
-        # Pre-CP, per-sample full-length mask used for the bridge-aligned MTP
-        # labels/mask below (built after this loop closes).
-        full_per_sample_loss_masks.append(loss_mask)
-        if not allgather_cp:
-            loss_mask = slice_with_cp(
-                loss_mask, 0, qkv_format, max_seqlen, dynamic_cp_size=cp_size, dynamic_cp_rank=cp_rank
-            )
-        loss_masks.append(loss_mask)
-    batch["loss_masks"] = per_sample_loss_masks
+    if prefix_share_enabled:
+        # Labels are computed by Relax's logical response loss. The model only
+        # requires a shape-compatible placeholder for its labels=None forward.
+        batch["full_loss_masks"] = torch.zeros_like(tokens, dtype=torch.int)
+    else:
+        loss_masks: list[torch.Tensor] = []
+        per_sample_loss_masks: list[torch.Tensor] = []
+        for loss_mask, total_length, response_length in zip(
+            batch["loss_masks"], batch["total_lengths"], batch["response_lengths"], strict=True
+        ):
+            if response_length == total_length:
+                loss_mask = align_loss_mask_for_sft(loss_mask)
+                per_sample_loss_masks.append(loss_mask)
+            else:
+                per_sample_loss_masks.append(loss_mask)
+                prompt_length = total_length - response_length
+                loss_mask = F.pad(loss_mask, (prompt_length - 1, 1), value=0)
+            # Pre-CP, per-sample full-length mask used for the bridge-aligned MTP
+            # labels/mask below (built after this loop closes).
+            full_per_sample_loss_masks.append(loss_mask)
+            if not allgather_cp:
+                loss_mask = slice_with_cp(
+                    loss_mask, 0, qkv_format, max_seqlen, dynamic_cp_size=cp_size, dynamic_cp_rank=cp_rank
+                )
+            loss_masks.append(loss_mask)
+        batch["loss_masks"] = per_sample_loss_masks
 
-    if qkv_format == "bshd":
-        loss_masks = torch.stack(loss_masks)
-    elif qkv_format == "thd" and allgather_cp:
-        # DSA: concatenate first (same as tokens), pad globally (same pad as above), then slice once.
-        loss_masks = torch.cat(loss_masks, dim=0)
-        if pad != 0:
-            loss_masks = F.pad(loss_masks, (0, pad), value=0)
-        loss_masks = loss_masks.chunk(cp_size, dim=0)[cp_rank].unsqueeze(0)
-    elif qkv_format == "thd":
-        loss_masks = torch.cat(loss_masks)
-        loss_masks = F.pad(loss_masks, (0, pad), value=0).unsqueeze(0)
+        if qkv_format == "bshd":
+            loss_masks = torch.stack(loss_masks)
+        elif qkv_format == "thd" and allgather_cp:
+            # DSA: concatenate first (same as tokens), pad globally (same pad as above), then slice once.
+            loss_masks = torch.cat(loss_masks, dim=0)
+            if pad != 0:
+                loss_masks = F.pad(loss_masks, (0, pad), value=0)
+            loss_masks = loss_masks.chunk(cp_size, dim=0)[cp_rank].unsqueeze(0)
+        elif qkv_format == "thd":
+            loss_masks = torch.cat(loss_masks)
+            loss_masks = F.pad(loss_masks, (0, pad), value=0).unsqueeze(0)
 
-    assert loss_masks.shape == tokens.shape, f"loss_masks.shape: {loss_masks.shape}, tokens.shape: {tokens.shape}"
-    batch["full_loss_masks"] = loss_masks
+        assert loss_masks.shape == tokens.shape, f"loss_masks.shape: {loss_masks.shape}, tokens.shape: {tokens.shape}"
+        batch["full_loss_masks"] = loss_masks
 
     # Bridge-aligned MTP labels/loss_mask for the VL+THD+CP unsplit path.
     # Legacy `batch["tokens"]` / `batch["full_loss_masks"]` use per-sample
@@ -912,6 +981,7 @@ def log_rollout_data(
                 "max_seq_lens",
                 "dynamic_global_batch_size",
                 "packed_seq_params",
+                "prefix_hash",
                 "vlm_packed_seq_params",
                 "__loss_scale__",
                 ROLLOUT_MINI_LOCAL_SAMPLE_COUNTS_KEY,

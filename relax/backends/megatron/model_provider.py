@@ -361,7 +361,12 @@ def get_model_provider_func(
             model = original_provide(*p_args, **p_kwargs)
             _maybe_mark_unsplit_forward(args, model)
             install_conditional_branch_sync(args, model)
-            _install_cp_probe(model)
+            if getattr(args, "train_prefix_share", False):
+                from relax.backends.megatron.prefix_share.qwen3_vl import install_qwen3_vl_prefix_share
+
+                install_qwen3_vl_prefix_share(args, model)
+            else:
+                _install_cp_probe(model)
             return model
 
         return provide_with_cp_probe

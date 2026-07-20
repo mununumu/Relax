@@ -26,6 +26,8 @@ def build_data_fields(args: Namespace) -> list[str]:
         fields.append("rollout_routed_experts")
     if args.multimodal_keys is not None:
         fields.append("multimodal_train_inputs")
+    if getattr(args, "train_prefix_share", False):
+        fields.append("prefix_hash")
     if args.use_opd:
         consume_opd_train_data(fields, args)
     return fields

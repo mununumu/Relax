@@ -537,6 +537,7 @@ def forward_only(
             loss_masks=batch.get("loss_masks", None),
             dynamic_cp_size=batch.get("dynamic_cp_size", None),
             dynamic_cp_rank=batch.get("dynamic_cp_rank", None),
+            prefix_share_predictor_indices=batch.get("prefix_share_predictor_indices"),
         )
 
         if getattr(args, "dynamic_context_parallel", False):

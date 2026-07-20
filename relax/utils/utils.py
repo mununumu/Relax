@@ -14,6 +14,7 @@ from tensordict import TensorDict
 from relax.utils.device import get_ray_accelerator_name
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
+from relax.utils.training.prefix_hash import PREFIX_HASH_BYTES, prepare_prefix_hashes
 from relax.utils.types import Sample
 
 
@@ -108,6 +109,9 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
         "truncated": [1 if sample.status == Sample.Status.TRUNCATED else 0 for sample in samples],
         "sample_indices": [sample.index for sample in samples],
     }
+
+    if getattr(args, "train_prefix_share", False):
+        train_data["prefix_hash"] = prepare_prefix_hashes(samples)
 
     # loss mask
     # TODO: compress the loss mask
@@ -266,6 +270,13 @@ def dict_to_tensordict(
                 torch.from_numpy(np.ascontiguousarray(arr.reshape(arr.shape[0], -1))).to(torch.int32) for arr in value
             ]
             result[key] = torch.nested.as_nested_tensor(tensors, layout=torch.jagged)
+            continue
+        if key == "prefix_hash":
+            if any(not isinstance(item, bytes) or len(item) != PREFIX_HASH_BYTES for item in value):
+                raise ValueError(f"prefix_hash entries must contain exactly {PREFIX_HASH_BYTES} bytes")
+            result[key] = torch.stack([torch.frombuffer(bytearray(item), dtype=torch.uint8) for item in value]).to(
+                device=device
+            )
             continue
         depth = _nesting_depth(value)
         if depth == 0:  # empty list []

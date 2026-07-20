@@ -96,6 +96,33 @@ def validate_args(args):
         assert args.calculate_per_token_loss, (
             "--calculate-per-token-loss must be set when context_parallel_size > 1 or dynamic_context_parallel is enabled (required by Megatron-Bridge)."
         )
+    if getattr(args, "train_prefix_share", False):
+        expected = {
+            "tensor_model_parallel_size": 2,
+            "pipeline_model_parallel_size": 1,
+            "context_parallel_size": 1,
+            "expert_model_parallel_size": 1,
+            "expert_tensor_parallel_size": 1,
+        }
+        mismatches = [
+            f"{name}={getattr(args, name, None)} (expected {value})"
+            for name, value in expected.items()
+            if getattr(args, name, None) != value
+        ]
+        if mismatches:
+            raise ValueError("Prefix Share phase-one topology mismatch: " + ", ".join(mismatches))
+        if not args.sequence_parallel:
+            raise ValueError("Prefix Share phase one requires --sequence-parallel")
+        if not args.bf16 or args.fp16:
+            raise ValueError("Prefix Share phase one requires BF16")
+        if getattr(args, "num_experts", None):
+            raise ValueError("Prefix Share phase one supports the dense Qwen3-VL-4B language model only")
+        if getattr(args, "virtual_pipeline_model_parallel_size", None) is not None:
+            raise ValueError("Prefix Share phase one does not support virtual pipeline parallelism")
+        if args.attention_dropout != 0.0 or args.hidden_dropout != 0.0:
+            raise ValueError("Prefix Share phase one requires zero attention and hidden dropout")
+        if args.recompute_granularity != "full" or args.recompute_method != "uniform":
+            raise ValueError("Prefix Share phase one requires full uniform recompute")
     return args
 
 
@@ -133,6 +160,39 @@ def _hf_validate_args(args, hf_config):
         return x == y
 
     errors = []
+    outer_hf_config = hf_config
+
+    if getattr(args, "train_prefix_share", False):
+        if getattr(outer_hf_config, "model_type", None) != "qwen3_vl" or not hasattr(outer_hf_config, "text_config"):
+            errors.append("Prefix Share phase one supports Qwen3-VL only")
+        else:
+            text_config = outer_hf_config.text_config
+            expected_special_tokens = {
+                "image_token_id": 151655,
+                "video_token_id": 151656,
+                "vision_start_token_id": 151652,
+            }
+            for name, expected in expected_special_tokens.items():
+                if getattr(outer_hf_config, name, None) != expected:
+                    errors.append(
+                        f"Prefix Share expected Qwen3-VL-4B {name}={expected}, "
+                        f"got {getattr(outer_hf_config, name, None)}"
+                    )
+            expected_qwen3_vl_4b = {
+                "num_hidden_layers": 36,
+                "hidden_size": 2560,
+                "intermediate_size": 9728,
+                "num_attention_heads": 32,
+                "num_key_value_heads": 8,
+                "head_dim": 128,
+            }
+            for name, expected in expected_qwen3_vl_4b.items():
+                if getattr(text_config, name, None) != expected:
+                    errors.append(
+                        f"Prefix Share expected Qwen3-VL-4B {name}={expected}, got {getattr(text_config, name, None)}"
+                    )
+            if _is_moe_config(text_config):
+                errors.append("Prefix Share phase one does not support MoE language layers")
 
     # Multimodal models (Qwen3-VL, Qwen3.5, Qwen3-Omni, etc.) use multi-axis RoPE whose
     # rotary_pos_emb is a Python list of tensors, not a single Tensor. Megatron's fused

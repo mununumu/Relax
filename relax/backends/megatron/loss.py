@@ -55,6 +55,7 @@ def get_responses(
     padded_total_lengths: list[int] | None = None,
     dynamic_cp_size: int | None = None,
     dynamic_cp_rank: int | None = None,
+    prefix_share_predictor_indices: tuple[torch.Tensor, ...] | None = None,
 ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
     """Yield response-aligned `(logits_chunk, tokens_chunk)` pairs per sample.
 
@@ -97,6 +98,9 @@ def get_responses(
         logits = logits.view(-1, logits.size(-1))
 
     cp_size = dynamic_cp_size if dynamic_cp_size is not None else mpu.get_context_parallel_world_size()
+    if prefix_share_predictor_indices is not None:
+        if qkv_format != "thd" or cp_size != 1 or len(prefix_share_predictor_indices) != len(unconcat_tokens):
+            raise RuntimeError("Prefix Share predictor mapping requires response-aligned THD data with CP1")
     end = 0
     seq_start = 0
     for i, (tokens, total_length, response_length) in enumerate(
@@ -105,7 +109,10 @@ def get_responses(
         max_seq_len = max_seq_lens[i] if max_seq_lens is not None else None
         padded_total_length = padded_total_lengths[i] if padded_total_lengths is not None else None
 
-        if cp_size == 1:
+        if prefix_share_predictor_indices is not None:
+            logits_chunk = logits.index_select(0, prefix_share_predictor_indices[i])
+            tokens_chunk = tokens[-response_length:]
+        elif cp_size == 1:
             if qkv_format == "bshd":
                 end = max_seq_len * i + total_length
                 start = end - response_length
@@ -293,6 +300,7 @@ def get_log_probs_and_entropy(
     padded_total_lengths: list[int] | None = None,
     dynamic_cp_size: int | None = None,
     dynamic_cp_rank: int | None = None,
+    prefix_share_predictor_indices: tuple[torch.Tensor, ...] | None = None,
     lm_head_forward: Callable[..., tuple[torch.Tensor, torch.Tensor | None]] | None = None,
     **_,
 ) -> tuple[torch.Tensor, dict[str, list[torch.Tensor]]]:
@@ -374,6 +382,7 @@ def get_log_probs_and_entropy(
             padded_total_lengths=padded_total_lengths,
             dynamic_cp_size=dynamic_cp_size,
             dynamic_cp_rank=dynamic_cp_rank,
+            prefix_share_predictor_indices=prefix_share_predictor_indices,
         )
     ):
         if lm_head_forward is not None:
@@ -456,6 +465,7 @@ def get_values(
     non_loss_data: bool = True,
     max_seq_lens: list[int] | None = None,
     padded_total_lengths: list[int] | None = None,
+    prefix_share_predictor_indices: tuple[torch.Tensor, ...] | None = None,
     **_,
 ) -> tuple[torch.Tensor, dict[str, list[torch.Tensor]]]:
     """Extract per-token value predictions over response tokens.
@@ -488,6 +498,7 @@ def get_values(
         response_lengths=response_lengths,
         max_seq_lens=max_seq_lens,
         padded_total_lengths=padded_total_lengths,
+        prefix_share_predictor_indices=prefix_share_predictor_indices,
     ):
         assert logits_chunk.size(-1) == 1, f"{logits_chunk.shape}"
         value_list.append(logits_chunk.squeeze(-1))
@@ -810,6 +821,7 @@ def policy_loss_function(
         padded_total_lengths=padded_total_lengths,
         dynamic_cp_size=batch.get("dynamic_cp_size", None),
         dynamic_cp_rank=batch.get("dynamic_cp_rank", None),
+        prefix_share_predictor_indices=batch.get("prefix_share_predictor_indices"),
     )
 
     log_probs = log_probs_and_entropy["log_probs"]
@@ -1092,6 +1104,7 @@ def value_loss_function(
         response_lengths=batch["response_lengths"],
         max_seq_lens=batch.get("max_seq_lens", None),
         padded_total_lengths=batch.get("padded_total_lengths", None),
+        prefix_share_predictor_indices=batch.get("prefix_share_predictor_indices"),
     )
     values = torch.cat([value.flatten() for value in values["values"]], dim=0)
 
@@ -1354,6 +1367,23 @@ def loss_function(
         # full-count denominator, leaving the final loss/grad unchanged.
 
     effective_num_tokens = torch.zeros_like(num_tokens) if is_dummy else num_tokens
+    prefix_share_stats = batch.get("prefix_share_stats")
+    if prefix_share_stats is not None:
+        metric_weight = (
+            effective_num_tokens.float() if args.calculate_per_token_loss else (0 if is_dummy else num_samples)
+        )
+        logical_tokens = prefix_share_stats["logical_tokens"]
+        logical_prefix_tokens = prefix_share_stats["logical_prefix_tokens"]
+        log.update(
+            {
+                "prefix_share/physical_token_ratio": metric_weight
+                * (prefix_share_stats["physical_tokens"] / logical_tokens),
+                "prefix_share/shared_response_fraction": metric_weight
+                * (prefix_share_stats["shared_responses"] / num_samples),
+                "prefix_share/prefix_token_reduction": metric_weight
+                * (prefix_share_stats["saved_prefix_tokens"] / logical_prefix_tokens),
+            }
+        )
     log_values = torch.tensor(
         [
             num_samples if not args.calculate_per_token_loss else effective_num_tokens,

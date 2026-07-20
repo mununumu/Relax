@@ -123,6 +123,19 @@ MISC_ARGS=(
    --attention-backend flash
 )
 
+PREFIX_SHARE_ARGS=()
+if [ "${TRAIN_PREFIX_SHARE:-0}" = "1" ]; then
+   prefix_share_backend="${TRAIN_PREFIX_SHARE_ATTENTION_BACKEND:-flex}"
+   case "${prefix_share_backend}" in
+      flex|magi) ;;
+      *) echo "TRAIN_PREFIX_SHARE_ATTENTION_BACKEND must be flex or magi" >&2; exit 2 ;;
+   esac
+   PREFIX_SHARE_ARGS=(
+      --train-prefix-share
+      --train-prefix-share-attention-backend "${prefix_share_backend}"
+   )
+fi
+
 mkdir -p log
 ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://127.0.0.1:8265" \
    ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
@@ -141,4 +154,5 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://127.0.0.1:8265" \
    "${WANDB_ARGS[@]}" \
    "${PERF_ARGS[@]}" \
    "${SGLANG_ARGS[@]}" \
-   "${MISC_ARGS[@]}"  2>&1 | tee log/qwen3-vl-4b-GRPO-gpu8-${now}.log
+   "${MISC_ARGS[@]}" \
+   "${PREFIX_SHARE_ARGS[@]}"  2>&1 | tee log/qwen3-vl-4b-GRPO-gpu8-${now}.log
