@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "experiment": "unshared_te_vs_magi",
+  "backends": [
+    "d0",
+    "d-ffa"
+  ],
+  "shapes": [
+    {
+      "id": "E1",
+      "prompt": 4096,
+      "response": 512,
+      "group": 4
+    },
+    {
+      "id": "E2",
+      "prompt": 4096,
+      "response": 512,
+      "group": 8
+    },
+    {
+      "id": "E3",
+      "prompt": 4096,
+      "response": 512,
+      "group": 16
+    },
+    {
+      "id": "E4",
+      "prompt": 512,
+      "response": 4096,
+      "group": 8
+    }
+  ],
+  "phases": {
+    "attention": {
+      "warmup": 10,
+      "iterations": 50,
+      "blocks": 3
+    },
+    "layer": {
+      "warmup": 5,
+      "iterations": 20,
+      "blocks": 3
+    },
+    "full": {
+      "warmup": 3,
+      "iterations": 10,
+      "blocks": 3
+    }
+  }
+}
