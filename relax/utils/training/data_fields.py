@@ -27,7 +27,7 @@ def build_data_fields(args: Namespace) -> list[str]:
     if args.multimodal_keys is not None:
         fields.append("multimodal_train_inputs")
     if getattr(args, "train_prefix_share", False):
-        fields.append("prefix_hash")
+        fields.append("prefix_paths")
     if args.use_opd:
         consume_opd_train_data(fields, args)
     return fields

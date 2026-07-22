@@ -7,37 +7,29 @@ import torch
 
 
 @dataclass(frozen=True, slots=True)
-class PrefixGroup:
-    """Responses with one identical prefix in a finalized model microbatch."""
+class PrefixTreeComponent:
+    """One independent tree in the packed physical forest."""
 
-    prefix_hash: bytes
-    prefix_length: int
-    response_positions: tuple[int, ...]
-    suffix_lengths: tuple[int, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class PrefixGroupRanges:
-    """Physical half-open token ranges for one prefix tree component."""
-
-    prefix: tuple[int, int]
-    suffixes: tuple[tuple[int, int], ...]
+    span: tuple[int, int]
+    shared_prefix_length: int
+    canonical_sample: int
 
 
 @dataclass(frozen=True, slots=True)
-class PrefixShareLayout:
-    """Compact token layout and logical predictor mapping for one
-    microbatch."""
+class PrefixTreePlan:
+    """Model-independent physical representation of logical trajectories."""
 
-    groups: tuple[PrefixGroup, ...]
-    group_ranges: tuple[PrefixGroupRanges, ...]
-    physical_tokens: torch.Tensor
-    predictor_indices: tuple[torch.Tensor, ...]
-    canonical_response_positions: tuple[int, ...]
+    tokens: torch.Tensor
+    parents: tuple[int, ...]
+    subtree_ends: tuple[int, ...]
+    depths: tuple[int, ...]
+    multiplicities: tuple[int, ...]
+    response_logit_indices: tuple[torch.Tensor, ...]
+    components: tuple[PrefixTreeComponent, ...]
 
     @property
-    def real_token_count(self) -> int:
-        return self.physical_tokens.numel()
+    def physical_token_count(self) -> int:
+        return self.tokens.numel()
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,10 +45,8 @@ class MagiAttentionMetadata:
 
 
 @dataclass(frozen=True, slots=True)
-class PrefixShareBatchMetadata:
-    """Immutable per-microbatch carrier captured by forward and recompute."""
+class PrefixTreeMetadata:
+    """Per-microbatch execution metadata shared by forward and recompute."""
 
-    layout: PrefixShareLayout
-    backend: str
-    padded_token_count: int
+    plan: PrefixTreePlan
     attention: FlexAttentionMetadata | MagiAttentionMetadata

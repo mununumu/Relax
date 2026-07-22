@@ -887,7 +887,7 @@ class MegatronTrainRayActor(TrainRayActor):
         if self.args.multimodal_keys is not None:
             data_fields.append("multimodal_train_inputs")
         if getattr(self.args, "train_prefix_share", False):
-            data_fields.append("prefix_hash")
+            data_fields.append("prefix_paths")
 
         if self._use_streaming_fwd():
             self._streaming_fwd_putback(rollout_id, "ref_log_probs", "ref_", data_fields)
@@ -933,7 +933,7 @@ class MegatronTrainRayActor(TrainRayActor):
         if self.args.multimodal_keys is not None:
             data_fields.append("multimodal_train_inputs")
         if getattr(self.args, "train_prefix_share", False):
-            data_fields.append("prefix_hash")
+            data_fields.append("prefix_paths")
 
         if self._use_streaming_fwd():
             self._streaming_fwd_putback(
@@ -1188,7 +1188,7 @@ class MegatronTrainRayActor(TrainRayActor):
                 if self.args.multimodal_keys is not None:
                     data_fields.append("multimodal_train_inputs")
                 if getattr(self.args, "train_prefix_share", False):
-                    data_fields.append("prefix_hash")
+                    data_fields.append("prefix_paths")
                 if self.args.use_opd and self.args.opd_type == "sglang":
                     data_fields.append("teacher_log_probs")
                 with timer("train_get_data"):
@@ -1378,7 +1378,7 @@ class MegatronTrainRayActor(TrainRayActor):
         if self.args.multimodal_keys is not None:
             data_fields.append("multimodal_train_inputs")
         if getattr(self.args, "train_prefix_share", False):
-            data_fields.append("prefix_hash")
+            data_fields.append("prefix_paths")
         if self.args.use_opd:
             consume_opd_train_data(data_fields, self.args)
         if getattr(self.args, "use_dynamic_batch_size", False):

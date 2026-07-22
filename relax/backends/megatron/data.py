@@ -280,8 +280,8 @@ def get_batch(
 
     assert "tokens" in keys
     prefix_share_enabled = getattr(get_args(), "train_prefix_share", False)
-    if prefix_share_enabled and "prefix_hash" not in keys:
-        keys = [*keys, "prefix_hash"]
+    if prefix_share_enabled and "prefix_paths" not in keys:
+        keys = [*keys, "prefix_paths"]
     if isinstance(data_iterator, DataIterator):
         batch = data_iterator.get_next(keys)
 
@@ -319,45 +319,22 @@ def get_batch(
     # use 0 as the pad token id should be fine?
     pad_token_id = 0
     pad_size = mpu.get_tensor_model_parallel_world_size() * pad_multiplier
-    # Logical responses remain available for predictor targets and loss metadata.
+    # for cp, we need all tokens to calculate logprob
     batch["unconcat_tokens"] = tokens
-    prefix_share_layout = None
     if prefix_share_enabled:
-        if qkv_format != "thd" or cp_size != 1 or allgather_cp or use_dynamic_context_parallel:
-            raise RuntimeError("Prefix Share currently requires THD, CP1, and no dynamic/all-gather CP")
-        if getattr(get_args(), "enable_mtp_training", False):
-            raise RuntimeError("Prefix Share phase one does not support MTP")
-        from relax.backends.megatron.prefix_share import build_prefix_groups, compact_prefix_shared_tokens
-        from relax.backends.megatron.prefix_share.materialize import select_prefix_shared_multimodal_inputs
+        from relax.backends.megatron.prefix_share import build_prefix_tree, select_multimodal_inputs
 
-        prefix_hashes = batch.get("prefix_hash")
-        if prefix_hashes is None:
-            raise RuntimeError("Prefix Share training data is missing response-aligned prefix_hash metadata")
-        prefix_groups = build_prefix_groups(
-            prefix_hashes,
+        prefix_tree_plan = build_prefix_tree(
+            tokens,
+            batch.pop("prefix_paths"),
             batch["total_lengths"],
             batch["response_lengths"],
         )
-        prefix_share_layout = compact_prefix_shared_tokens(tokens, prefix_groups)
-        batch["prefix_share_predictor_indices"] = prefix_share_layout.predictor_indices
-        batch["prefix_share_stats"] = {
-            "logical_tokens": sum(int(length) for length in batch["total_lengths"]),
-            "physical_tokens": prefix_share_layout.real_token_count,
-            "shared_responses": sum(
-                len(group.response_positions) for group in prefix_groups if len(group.response_positions) > 1
-            ),
-            "logical_prefix_tokens": sum(
-                len(group.response_positions) * group.prefix_length for group in prefix_groups
-            ),
-            "saved_prefix_tokens": sum(
-                (len(group.response_positions) - 1) * group.prefix_length for group in prefix_groups
-            ),
-        }
-        batch["multimodal_train_inputs"] = select_prefix_shared_multimodal_inputs(
-            batch.get("multimodal_train_inputs"), prefix_share_layout
+        batch["response_logit_indices"] = prefix_tree_plan.response_logit_indices
+        batch["multimodal_train_inputs"] = select_multimodal_inputs(
+            batch.get("multimodal_train_inputs"), prefix_tree_plan
         )
-        batch.pop("prefix_hash", None)
-        tokens = [prefix_share_layout.physical_tokens]
+        tokens = [prefix_tree_plan.tokens]
 
     if qkv_format == "bshd":
         max_seqlen = batch["max_seq_lens"][0]
@@ -493,23 +470,15 @@ def get_batch(
     batch["packed_seq_params"] = packed_seq_params
 
     if prefix_share_enabled:
-        from relax.backends.megatron.prefix_share import PrefixShareBatchMetadata, get_prefix_attention_backend
+        from relax.backends.megatron.prefix_share.attention import build_prefix_metadata
 
-        backend_name = get_args().train_prefix_share_attention_backend
-        backend = get_prefix_attention_backend(backend_name)
-        attention_metadata = backend.build_metadata(
-            prefix_share_layout,
+        packed_seq_params.prefix_tree_metadata = build_prefix_metadata(
+            prefix_tree_plan,
+            backend_name=get_args().train_prefix_share_attention_backend,
             padded_token_count=tokens.size(1),
             device=tokens.device,
             process_group=mpu.get_context_parallel_group(),
         )
-        prefix_share_metadata = PrefixShareBatchMetadata(
-            layout=prefix_share_layout,
-            backend=backend_name,
-            padded_token_count=tokens.size(1),
-            attention=attention_metadata,
-        )
-        packed_seq_params.prefix_share_metadata = prefix_share_metadata
 
     from relax.utils.sft_utils import align_loss_mask_for_sft
 
@@ -981,7 +950,7 @@ def log_rollout_data(
                 "max_seq_lens",
                 "dynamic_global_batch_size",
                 "packed_seq_params",
-                "prefix_hash",
+                "prefix_paths",
                 "vlm_packed_seq_params",
                 "__loss_scale__",
                 ROLLOUT_MINI_LOCAL_SAMPLE_COUNTS_KEY,

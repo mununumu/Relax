@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""FlexAttention and MagiAttention lowering for a prefix forest."""
+"""Attention backends for a physical prefix forest."""
 
 from __future__ import annotations
 
@@ -12,20 +12,13 @@ import torch.distributed as dist
 from torch import nn
 from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 
-from .types import (
-    FlexAttentionMetadata,
-    MagiAttentionMetadata,
-    PrefixShareBatchMetadata,
-    PrefixShareLayout,
-)
+from .types import FlexAttentionMetadata, MagiAttentionMetadata, PrefixTreeMetadata, PrefixTreePlan
 
 
 class PrefixAttentionBackend(Protocol):
-    name: str
-
     def build_metadata(
         self,
-        layout: PrefixShareLayout,
+        plan: PrefixTreePlan,
         *,
         padded_token_count: int,
         device: torch.device,
@@ -38,47 +31,24 @@ class PrefixAttentionBackend(Protocol):
         key: torch.Tensor,
         value: torch.Tensor,
         metadata: FlexAttentionMetadata | MagiAttentionMetadata,
-        *,
         softmax_scale: float | None,
     ) -> torch.Tensor: ...
 
 
-def _validate_local_process_group(process_group: dist.ProcessGroup | None) -> None:
-    if not dist.is_initialized():
-        if process_group is not None:
-            raise RuntimeError("a process group was provided before torch.distributed initialization")
-        return
-    if process_group is None:
-        raise RuntimeError("Prefix Share attention requires an explicit context-parallel process group")
-    if dist.get_world_size(process_group) != 1:
-        raise RuntimeError("the initial Prefix Share implementation supports context parallel size one only")
-
-
-def _build_component_tensors(
-    layout: PrefixShareLayout, padded_token_count: int, device: torch.device
+def _tree_tensors(
+    plan: PrefixTreePlan, padded_token_count: int, device: torch.device
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    if padded_token_count < layout.real_token_count:
-        raise ValueError("padded token count cannot be smaller than the compact physical stream")
-    component_ids = [-1] * padded_token_count
-    branch_ids = [-2] * padded_token_count
-    for component_id, ranges in enumerate(layout.group_ranges):
-        prefix_start, prefix_stop = ranges.prefix
-        component_ids[prefix_start:prefix_stop] = [component_id] * (prefix_stop - prefix_start)
-        branch_ids[prefix_start:prefix_stop] = [-1] * (prefix_stop - prefix_start)
-        for branch_id, (suffix_start, suffix_stop) in enumerate(ranges.suffixes):
-            component_ids[suffix_start:suffix_stop] = [component_id] * (suffix_stop - suffix_start)
-            branch_ids[suffix_start:suffix_stop] = [branch_id] * (suffix_stop - suffix_start)
-
-    if padded_token_count > layout.real_token_count:
-        padding_component = len(layout.groups)
-        component_ids[layout.real_token_count :] = [padding_component] * (padded_token_count - layout.real_token_count)
-        branch_ids[layout.real_token_count :] = [-1] * (padded_token_count - layout.real_token_count)
-
-    if -1 in component_ids or -2 in branch_ids:
-        raise RuntimeError("Prefix Share ranges do not cover the complete physical token stream")
+    component_ids = [0] * padded_token_count
+    for component_id, component in enumerate(plan.components):
+        start, stop = component.span
+        component_ids[start:stop] = [component_id] * (stop - start)
+    component_ids[plan.physical_token_count :] = [len(plan.components)] * (
+        padded_token_count - plan.physical_token_count
+    )
+    subtree_ends = [*plan.subtree_ends, *([padded_token_count] * (padded_token_count - plan.physical_token_count))]
     return (
         torch.tensor(component_ids, dtype=torch.int32, device=device),
-        torch.tensor(branch_ids, dtype=torch.int32, device=device),
+        torch.tensor(subtree_ends, dtype=torch.int32, device=device),
     )
 
 
@@ -95,91 +65,106 @@ def _flex_forward(
 _compiled_flex_forward: Callable[..., torch.Tensor] = torch.compile(_flex_forward, dynamic=True)
 
 
-class FlexPrefixAttentionBackend:
-    name = "flex"
-
+class FlexPrefixAttention:
     def build_metadata(
         self,
-        layout: PrefixShareLayout,
+        plan: PrefixTreePlan,
         *,
         padded_token_count: int,
         device: torch.device,
         process_group: dist.ProcessGroup | None,
     ) -> FlexAttentionMetadata:
-        _validate_local_process_group(process_group)
-        component_ids, branch_ids = _build_component_tensors(layout, padded_token_count, device)
+        del process_group
+        component_ids, subtree_ends = _tree_tensors(plan, padded_token_count, device)
 
-        def forest_mask(_batch, _head, query_index, key_index):
-            same_component = component_ids[query_index] == component_ids[key_index]
-            query_branch = branch_ids[query_index]
-            key_branch = branch_ids[key_index]
-            prefix_query = query_branch == -1
-            prefix_key = key_branch == -1
-            prefix_edge = prefix_query & prefix_key & (key_index <= query_index)
-            suffix_edge = (~prefix_query) & (prefix_key | ((query_branch == key_branch) & (key_index <= query_index)))
-            return same_component & (prefix_edge | suffix_edge)
+        def tree_mask(_batch, _head, query_index, key_index):
+            return (
+                (component_ids[query_index] == component_ids[key_index])
+                & (key_index <= query_index)
+                & (query_index < subtree_ends[key_index])
+            )
 
-        block_mask = create_block_mask(
-            forest_mask,
-            B=1,
-            H=None,
-            Q_LEN=padded_token_count,
-            KV_LEN=padded_token_count,
-            device=device,
-            BLOCK_SIZE=128,
-            _compile=True,
+        return FlexAttentionMetadata(
+            block_mask=create_block_mask(
+                tree_mask,
+                B=1,
+                H=None,
+                Q_LEN=padded_token_count,
+                KV_LEN=padded_token_count,
+                device=device,
+                BLOCK_SIZE=128,
+                _compile=True,
+            )
         )
-        return FlexAttentionMetadata(block_mask=block_mask)
 
     def forward(
         self,
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        metadata: FlexAttentionMetadata | MagiAttentionMetadata,
-        *,
+        metadata: FlexAttentionMetadata,
         softmax_scale: float | None,
     ) -> torch.Tensor:
-        if not isinstance(metadata, FlexAttentionMetadata):
-            raise TypeError("Flex backend received non-Flex attention metadata")
-        if query.ndim != 3 or key.ndim != 3 or value.ndim != 3:
-            raise ValueError("Prefix Share Flex backend expects packed THD Q/K/V with shape [T, H, D]")
-        q = query.permute(1, 0, 2).unsqueeze(0)
-        k = key.permute(1, 0, 2).unsqueeze(0)
-        v = value.permute(1, 0, 2).unsqueeze(0)
-        output = _compiled_flex_forward(q, k, v, metadata.block_mask, softmax_scale)
+        output = _compiled_flex_forward(
+            query.permute(1, 0, 2).unsqueeze(0),
+            key.permute(1, 0, 2).unsqueeze(0),
+            value.permute(1, 0, 2).unsqueeze(0),
+            metadata.block_mask,
+            softmax_scale,
+        )
         return output.squeeze(0).permute(1, 0, 2).contiguous()
 
 
-class MagiPrefixAttentionBackend:
-    name = "magi"
+def _tree_segments(plan: PrefixTreePlan) -> list[tuple[tuple[int, int], tuple[int, ...]]]:
+    """Split preorder nodes into maximal chains and their ancestor chains."""
+    child_counts = [0] * plan.physical_token_count
+    for parent in plan.parents:
+        if parent >= 0:
+            child_counts[parent] += 1
 
+    segments: list[tuple[tuple[int, int], tuple[int, ...]]] = []
+    node_segments = [-1] * plan.physical_token_count
+    for start, parent in enumerate(plan.parents):
+        if parent >= 0 and child_counts[parent] == 1:
+            continue
+
+        stop = start + 1
+        while stop < plan.physical_token_count and plan.parents[stop] == stop - 1 and child_counts[stop - 1] == 1:
+            stop += 1
+
+        parent_segment = node_segments[parent] if parent >= 0 else -1
+        ancestors = () if parent_segment < 0 else (*segments[parent_segment][1], parent_segment)
+        segment = len(segments)
+        segments.append(((start, stop), ancestors))
+        node_segments[start:stop] = [segment] * (stop - start)
+    return segments
+
+
+class MagiPrefixAttention:
     def build_metadata(
         self,
-        layout: PrefixShareLayout,
+        plan: PrefixTreePlan,
         *,
         padded_token_count: int,
         device: torch.device,
         process_group: dist.ProcessGroup | None,
     ) -> MagiAttentionMetadata:
-        _validate_local_process_group(process_group)
-        if padded_token_count < layout.real_token_count:
-            raise ValueError("padded token count cannot be smaller than the compact physical stream")
-        q_ranges: list[tuple[int, int]] = []
-        k_ranges: list[tuple[int, int]] = []
-        attention_types: list[int] = []
-
-        for ranges in layout.group_ranges:
-            q_ranges.append(ranges.prefix)
-            k_ranges.append(ranges.prefix)
+        del process_group
+        q_ranges = []
+        k_ranges = []
+        attention_types = []
+        segments = _tree_segments(plan)
+        for query_range, ancestors in segments:
+            for ancestor in ancestors:
+                q_ranges.append(query_range)
+                k_ranges.append(segments[ancestor][0])
+                attention_types.append(0)
+            q_ranges.append(query_range)
+            k_ranges.append(query_range)
             attention_types.append(1)
-            for suffix in ranges.suffixes:
-                q_ranges.extend((suffix, suffix))
-                k_ranges.extend((ranges.prefix, suffix))
-                attention_types.extend((0, 1))
 
-        if padded_token_count > layout.real_token_count:
-            padding = (layout.real_token_count, padded_token_count)
+        if padded_token_count > plan.physical_token_count:
+            padding = (plan.physical_token_count, padded_token_count)
             q_ranges.append(padding)
             k_ranges.append(padding)
             attention_types.append(1)
@@ -195,15 +180,9 @@ class MagiPrefixAttentionBackend:
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        metadata: FlexAttentionMetadata | MagiAttentionMetadata,
-        *,
+        metadata: MagiAttentionMetadata,
         softmax_scale: float | None,
     ) -> torch.Tensor:
-        if not isinstance(metadata, MagiAttentionMetadata):
-            raise TypeError("Magi backend received non-Magi attention metadata")
-        if query.ndim != 3 or key.ndim != 3 or value.ndim != 3:
-            raise ValueError("Prefix Share Magi backend expects packed THD Q/K/V with shape [T, H, D]")
-
         from magi_attention.functional import flex_flash_attn_func
 
         output, _ = flex_flash_attn_func(
@@ -214,7 +193,6 @@ class MagiPrefixAttentionBackend:
             k_ranges=metadata.k_ranges,
             attn_type_map=metadata.attention_types,
             softmax_scale=softmax_scale,
-            auto_range_merge=False,
             pack_gqa=False,
             cat_gqa=False,
         )
@@ -222,42 +200,39 @@ class MagiPrefixAttentionBackend:
 
 
 def get_prefix_attention_backend(name: str) -> PrefixAttentionBackend:
-    if name == "flex":
-        return FlexPrefixAttentionBackend()
-    if name == "magi":
-        return MagiPrefixAttentionBackend()
-    raise ValueError(f"unsupported Prefix Share attention backend: {name}")
+    return {"flex": FlexPrefixAttention, "magi": MagiPrefixAttention}[name]()
 
 
-class PrefixShareCoreAttention(nn.Module):
-    """Megatron core-attention replacement that preserves TP/SP projections."""
+def build_prefix_metadata(
+    plan: PrefixTreePlan,
+    *,
+    backend_name: str,
+    padded_token_count: int,
+    device: torch.device,
+    process_group: dist.ProcessGroup | None,
+) -> PrefixTreeMetadata:
+    attention = get_prefix_attention_backend(backend_name).build_metadata(
+        plan,
+        padded_token_count=padded_token_count,
+        device=device,
+        process_group=process_group,
+    )
+    return PrefixTreeMetadata(plan=plan, attention=attention)
 
-    def __init__(
-        self,
-        backend: PrefixAttentionBackend,
-        *,
-        softmax_scale: float | None = None,
-        expected_local_heads: tuple[int, int] | None = None,
-        expected_head_dim: int | None = None,
-    ) -> None:
+
+class PrefixTreeCoreAttention(nn.Module):
+    """Core-attention replacement; TP/SP projections remain Megatron-owned."""
+
+    def __init__(self, backend: PrefixAttentionBackend, softmax_scale: float | None = None) -> None:
         super().__init__()
         self.backend = backend
         self.softmax_scale = softmax_scale
-        self.expected_local_heads = expected_local_heads
-        self.expected_head_dim = expected_head_dim
 
     def get_extra_state(self) -> torch.Tensor:
-        """Preserve the empty Transformer Engine core-attention checkpoint
-        key."""
         return torch.empty(0, dtype=torch.uint8)
 
     def set_extra_state(self, state: Any) -> None:
-        """Accept only the empty BF16 TE attention state used by the target
-        model."""
-        if state is None:
-            return
-        if not isinstance(state, torch.Tensor) or state.numel() != 0:
-            raise RuntimeError("Prefix Share cannot load non-empty core-attention extra state")
+        del state
 
     def sharded_state_dict(
         self,
@@ -265,8 +240,6 @@ class PrefixShareCoreAttention(nn.Module):
         sharded_offsets: tuple[tuple[int, int, int], ...] = (),
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Match vanilla TE attention, which omits empty state from distributed
-        checkpoints."""
         del prefix, sharded_offsets, metadata
         return {}
 
@@ -276,51 +249,9 @@ class PrefixShareCoreAttention(nn.Module):
         key: torch.Tensor,
         value: torch.Tensor,
         attention_mask: torch.Tensor | None,
-        attn_mask_type: Any = None,
-        attention_bias: torch.Tensor | None = None,
         packed_seq_params: Any = None,
         **_: Any,
     ) -> torch.Tensor:
-        del attn_mask_type
-        if attention_bias is not None:
-            raise ValueError("Prefix Share attention does not support attention bias")
-        if attention_mask is not None:
-            raise ValueError("Prefix Share forest masking is carried by backend metadata, not attention_mask")
-        metadata = getattr(packed_seq_params, "prefix_share_metadata", None)
-        if not isinstance(metadata, PrefixShareBatchMetadata):
-            raise RuntimeError("Prefix Share core attention requires per-microbatch metadata")
-        if metadata.backend != self.backend.name:
-            raise RuntimeError(
-                f"Prefix Share metadata backend {metadata.backend!r} does not match {self.backend.name!r}"
-            )
-        if query.size(0) != metadata.padded_token_count:
-            raise RuntimeError(
-                f"core attention received {query.size(0)} tokens, expected {metadata.padded_token_count}"
-            )
-        if query.ndim != 3 or key.ndim != 3 or value.ndim != 3:
-            raise RuntimeError("Qwen3-VL Prefix Share core attention requires packed THD Q/K/V shaped [T, H, D]")
-        if key.shape != value.shape or query.size(0) != key.size(0) or query.size(2) != key.size(2):
-            raise RuntimeError(
-                f"incompatible Prefix Share Q/K/V shapes: Q={tuple(query.shape)}, "
-                f"K={tuple(key.shape)}, V={tuple(value.shape)}"
-            )
-        if query.size(1) % key.size(1) != 0:
-            raise RuntimeError("Prefix Share requires an integral GQA query-to-KV head ratio")
-        if self.expected_local_heads is not None:
-            expected_query_heads, expected_kv_heads = self.expected_local_heads
-            if query.size(1) != expected_query_heads or key.size(1) != expected_kv_heads:
-                raise RuntimeError(
-                    f"unexpected TP-local Prefix Share heads: Q={query.size(1)}, K/V={key.size(1)}, "
-                    f"expected Q={expected_query_heads}, K/V={expected_kv_heads}"
-                )
-        if self.expected_head_dim is not None and query.size(2) != self.expected_head_dim:
-            raise RuntimeError(
-                f"unexpected Prefix Share head dimension {query.size(2)}, expected {self.expected_head_dim}"
-            )
-        return self.backend.forward(
-            query,
-            key,
-            value,
-            metadata.attention,
-            softmax_scale=self.softmax_scale,
-        )
+        del attention_mask
+        metadata: PrefixTreeMetadata = packed_seq_params.prefix_tree_metadata
+        return self.backend.forward(query, key, value, metadata.attention, self.softmax_scale)

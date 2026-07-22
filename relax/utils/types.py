@@ -144,9 +144,6 @@ class Sample:
 
     prefix_cache_info: PrefixCacheInfo = field(default_factory=PrefixCacheInfo)
 
-    # Keep new optional fields at the end to preserve the positional-init ABI.
-    prefix_hash: bytes | None = None  # Exact model-consumed prefix identity for Prefix Share training.
-
     def to_dict(self):
         value = self.__dict__.copy()
         value["status"] = self.status.value
@@ -216,7 +213,7 @@ class ParamInfo:
 # A dict-based batch produced along the rollout -> training path
 # In Megatron backend, several fields are converted to torch.Tensor lists on GPU
 # before being consumed by data iterators (see megatron_utils.actor._get_rollout_data).
-RolloutBatch = dict[str, list[torch.Tensor] | list[int] | list[float] | list[str] | list[bytes]]
+RolloutBatch = dict[str, list[torch.Tensor] | list[int] | list[float] | list[str]]
 
 SFTBatch = dict[str, list[torch.Tensor] | list[int] | list[str] | dict | None]
 """SFT 训练 batch 的 dict alias。

@@ -33,9 +33,9 @@ def _run_tp2_sp_probe(rank: int, world_size: int, port: int, backend_name: str) 
     from megatron.core.transformer.attention import AttnMaskType, PackedSeqParams
     from megatron.core.transformer.transformer_config import TransformerConfig
 
-    from relax.backends.megatron.prefix_share.attention import PrefixShareCoreAttention, get_prefix_attention_backend
-    from relax.backends.megatron.prefix_share.materialize import build_prefix_groups, compact_prefix_shared_tokens
-    from relax.backends.megatron.prefix_share.types import PrefixShareBatchMetadata
+    from relax.backends.megatron.prefix_share.attention import PrefixTreeCoreAttention, get_prefix_attention_backend
+    from relax.backends.megatron.prefix_share.materialize import build_prefix_tree
+    from relax.backends.megatron.prefix_share.types import PrefixTreeMetadata
 
     try:
         parallel_state.initialize_model_parallel(
@@ -84,33 +84,24 @@ def _run_tp2_sp_probe(rank: int, world_size: int, port: int, backend_name: str) 
             torch.tensor([1, 2, 3, 6, 7], device=rank),
             torch.tensor([8, 9, 10, 11], device=rank),
         ]
-        groups = build_prefix_groups(
-            [b"a" * 32, b"a" * 32, b"b" * 32],
+        plan = build_prefix_tree(
+            logical_tokens,
+            [torch.tensor([0, 1, 2, 3, 4]), torch.tensor([0, 1, 2, 5, 6]), torch.tensor([7, 8, 9, 10])],
             total_lengths=[5, 5, 4],
             response_lengths=[2, 2, 2],
         )
-        layout = compact_prefix_shared_tokens(logical_tokens, groups)
         padded_token_count = 16
         backend = get_prefix_attention_backend(backend_name)
         attention_metadata = backend.build_metadata(
-            layout,
+            plan,
             padded_token_count=padded_token_count,
             device=torch.device("cuda", rank),
             process_group=cp_group,
         )
-        metadata = PrefixShareBatchMetadata(
-            layout=layout,
-            backend=backend_name,
-            padded_token_count=padded_token_count,
-            attention=attention_metadata,
-        )
+        metadata = PrefixTreeMetadata(plan=plan, attention=attention_metadata)
         packed_seq_params = PackedSeqParams(qkv_format="thd")
-        packed_seq_params.prefix_share_metadata = metadata
-        self_attention.core_attention = PrefixShareCoreAttention(
-            backend,
-            expected_local_heads=(16, 4),
-            expected_head_dim=128,
-        ).cuda()
+        packed_seq_params.prefix_tree_metadata = metadata
+        self_attention.core_attention = PrefixTreeCoreAttention(backend).cuda()
 
         torch.manual_seed(1234)
         full_hidden = torch.randn(
@@ -162,14 +153,11 @@ def _run_tp2_sp_probe(rank: int, world_size: int, port: int, backend_name: str) 
             torch.testing.assert_close(gradient, direct_param_grads[name], atol=3e-2, rtol=3e-2)
 
         descriptor_values = [
-            metadata.padded_token_count,
-            metadata.layout.real_token_count,
-            len(metadata.layout.groups),
+            metadata.plan.physical_token_count,
+            len(metadata.plan.components),
         ]
-        for ranges in metadata.layout.group_ranges:
-            descriptor_values.extend((*ranges.prefix, len(ranges.suffixes)))
-            for suffix in ranges.suffixes:
-                descriptor_values.extend(suffix)
+        descriptor_values.extend(metadata.plan.parents)
+        descriptor_values.extend(metadata.plan.subtree_ends)
         descriptor = torch.tensor(descriptor_values, device=rank, dtype=torch.int64)
         descriptors = [torch.empty_like(descriptor) for _ in range(world_size)]
         dist.all_gather(descriptors, descriptor)

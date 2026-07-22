@@ -1,159 +1,117 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Microbatch-local grouping and physical token compaction."""
+"""Build a physical prefix forest from logical rollout trajectories."""
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from typing import Any
 
 import torch
 
-from relax.utils.training.prefix_hash import PREFIX_HASH_BYTES
-
-from .types import PrefixGroup, PrefixGroupRanges, PrefixShareLayout
+from .types import PrefixTreeComponent, PrefixTreePlan
 
 
-def _as_hash(value: bytes | torch.Tensor) -> bytes:
-    if isinstance(value, bytes):
-        result = value
-    elif isinstance(value, torch.Tensor):
-        if value.device.type != "cpu":
-            raise ValueError("prefix_hash metadata must remain on CPU until microbatch grouping")
-        if value.dtype != torch.uint8 or value.ndim != 1:
-            raise ValueError("prefix_hash tensor must have shape [32] and dtype torch.uint8")
-        result = value.numpy().tobytes()
-    else:
-        raise TypeError(f"unsupported prefix_hash value: {type(value).__name__}")
-    if len(result) != PREFIX_HASH_BYTES:
-        raise ValueError(f"prefix_hash must contain {PREFIX_HASH_BYTES} bytes")
-    return result
-
-
-def build_prefix_groups(
-    prefix_hashes: Sequence[bytes | torch.Tensor],
+def build_prefix_tree(
+    tokens: Sequence[torch.Tensor],
+    node_paths: Sequence[torch.Tensor],
     total_lengths: Sequence[int],
     response_lengths: Sequence[int],
-) -> tuple[PrefixGroup, ...]:
-    """Group finalized microbatch responses by hash in stable first-seen
-    order."""
-    if not (len(prefix_hashes) == len(total_lengths) == len(response_lengths)):
-        raise ValueError("prefix hashes and logical lengths must have the same number of responses")
-    if len(prefix_hashes) == 0:
-        raise ValueError("Prefix Share does not accept an empty microbatch")
+) -> PrefixTreePlan:
+    """Materialize unique nodes in preorder and map logical targets back to
+    them."""
+    node_tokens: dict[int, torch.Tensor] = {}
+    parents: dict[int, int] = {}
+    children: dict[int, list[int]] = defaultdict(list)
+    multiplicities: Counter[int] = Counter()
+    logical_paths: list[list[int]] = []
+    canonical_samples: dict[int, int] = {}
 
-    mutable_groups: dict[bytes, tuple[int, list[int], list[int]]] = {}
-    for response_position, (raw_hash, total_length, suffix_length) in enumerate(
-        zip(prefix_hashes, total_lengths, response_lengths, strict=True)
-    ):
-        prefix_hash = _as_hash(raw_hash)
-        prefix_length = int(total_length) - int(suffix_length)
-        if prefix_length <= 0 or suffix_length <= 0:
-            raise ValueError(
-                f"invalid logical lengths at response position {response_position}: "
-                f"total={total_length}, response={suffix_length}"
+    for sample_position, (sample_tokens, raw_path) in enumerate(zip(tokens, node_paths, strict=True)):
+        path = [int(node) for node in raw_path]
+        logical_paths.append(path)
+        canonical_samples.setdefault(path[0], sample_position)
+        for offset, node in enumerate(path):
+            parent = path[offset - 1] if offset else -1
+            node_tokens.setdefault(node, sample_tokens[offset])
+            parents[node] = parent
+            multiplicities[node] += 1
+            if parent >= 0 and node not in children[parent]:
+                children[parent].append(node)
+
+    physical_nodes: list[int] = []
+    physical_parents: list[int] = []
+    subtree_ends: list[int] = []
+    depths: list[int] = []
+    components: list[PrefixTreeComponent] = []
+    node_to_physical: dict[int, int] = {}
+
+    for root in canonical_samples:
+        start = len(physical_nodes)
+        stack = [(root, 0, False)]
+        while stack:
+            node, depth, visited = stack.pop()
+            if visited:
+                subtree_ends[node_to_physical[node]] = len(physical_nodes)
+                continue
+
+            physical_index = len(physical_nodes)
+            node_to_physical[node] = physical_index
+            physical_nodes.append(node)
+            physical_parents.append(node_to_physical.get(parents[node], -1))
+            depths.append(depth)
+            subtree_ends.append(0)
+            stack.append((node, depth, True))
+            stack.extend((child, depth + 1, False) for child in reversed(children[node]))
+
+        shared_prefix_length = 1
+        node = root
+        while len(children[node]) == 1 and multiplicities[children[node][0]] == multiplicities[root]:
+            node = children[node][0]
+            shared_prefix_length += 1
+        components.append(
+            PrefixTreeComponent(
+                span=(start, len(physical_nodes)),
+                shared_prefix_length=shared_prefix_length,
+                canonical_sample=canonical_samples[root],
             )
-        existing = mutable_groups.get(prefix_hash)
-        if existing is None:
-            mutable_groups[prefix_hash] = (prefix_length, [response_position], [int(suffix_length)])
-        else:
-            expected_prefix_length, positions, suffix_lengths = existing
-            if prefix_length != expected_prefix_length:
-                raise ValueError("identical prefix_hash values produced different prefix boundaries")
-            positions.append(response_position)
-            suffix_lengths.append(int(suffix_length))
-
-    return tuple(
-        PrefixGroup(
-            prefix_hash=prefix_hash,
-            prefix_length=prefix_length,
-            response_positions=tuple(response_positions),
-            suffix_lengths=tuple(suffix_lengths),
         )
-        for prefix_hash, (prefix_length, response_positions, suffix_lengths) in mutable_groups.items()
+
+    response_logit_indices: list[torch.Tensor] = []
+    for path, total_length, response_length in zip(logical_paths, total_lengths, response_lengths, strict=True):
+        prompt_length = int(total_length) - int(response_length)
+        physical_path = torch.tensor(
+            [node_to_physical[node] for node in path], dtype=torch.long, device=tokens[0].device
+        )
+        response_logit_indices.append(physical_path[prompt_length - 1 : -1])
+
+    return PrefixTreePlan(
+        tokens=torch.stack([node_tokens[node] for node in physical_nodes]),
+        parents=tuple(physical_parents),
+        subtree_ends=tuple(subtree_ends),
+        depths=tuple(depths),
+        multiplicities=tuple(multiplicities[node] for node in physical_nodes),
+        response_logit_indices=tuple(response_logit_indices),
+        components=tuple(components),
     )
 
 
-def compact_prefix_shared_tokens(tokens: Sequence[torch.Tensor], groups: tuple[PrefixGroup, ...]) -> PrefixShareLayout:
-    """Create one physical forest and predictor map without copying logical
-    loss data."""
-    if not tokens or not groups:
-        raise ValueError("tokens and groups must be non-empty")
-
-    expected_positions = list(range(len(tokens)))
-    actual_positions = sorted(position for group in groups for position in group.response_positions)
-    if actual_positions != expected_positions:
-        raise ValueError("PrefixGroup response positions must cover the logical microbatch exactly once")
-
-    physical_parts: list[torch.Tensor] = []
-    group_ranges: list[PrefixGroupRanges] = []
-    predictor_indices: list[torch.Tensor | None] = [None] * len(tokens)
-    canonical_positions: list[int] = []
-    physical_offset = 0
-
-    for group in groups:
-        canonical_position = group.response_positions[0]
-        canonical_positions.append(canonical_position)
-        canonical_tokens = tokens[canonical_position]
-        prefix_start = physical_offset
-        prefix_stop = prefix_start + group.prefix_length
-        physical_parts.append(canonical_tokens[: group.prefix_length])
-        physical_offset = prefix_stop
-
-        suffix_ranges: list[tuple[int, int]] = []
-        for response_position, suffix_length in zip(group.response_positions, group.suffix_lengths, strict=True):
-            logical_tokens = tokens[response_position]
-            if logical_tokens.ndim != 1 or logical_tokens.numel() != group.prefix_length + suffix_length:
-                raise ValueError(f"token length mismatch at response position {response_position}")
-            suffix_start = physical_offset
-            suffix_stop = suffix_start + suffix_length
-            physical_parts.append(logical_tokens[-suffix_length:])
-            physical_offset = suffix_stop
-            suffix_ranges.append((suffix_start, suffix_stop))
-
-            predictors = torch.cat(
-                [
-                    torch.tensor([prefix_stop - 1], dtype=torch.long, device=logical_tokens.device),
-                    torch.arange(suffix_start, suffix_stop - 1, dtype=torch.long, device=logical_tokens.device),
-                ]
-            )
-            predictor_indices[response_position] = predictors
-
-        group_ranges.append(PrefixGroupRanges(prefix=(prefix_start, prefix_stop), suffixes=tuple(suffix_ranges)))
-
-    if any(indices is None for indices in predictor_indices):
-        raise RuntimeError("internal error: incomplete Prefix Share predictor mapping")
-
-    return PrefixShareLayout(
-        groups=groups,
-        group_ranges=tuple(group_ranges),
-        physical_tokens=torch.cat(physical_parts),
-        predictor_indices=tuple(indices for indices in predictor_indices if indices is not None),
-        canonical_response_positions=tuple(canonical_positions),
-    )
-
-
-def select_prefix_shared_multimodal_inputs(
+def select_multimodal_inputs(
     multimodal_inputs: Sequence[dict[str, Any] | None] | None,
-    layout: PrefixShareLayout,
+    plan: PrefixTreePlan,
 ) -> list[dict[str, Any] | None] | None:
-    """Select the canonical image payload that accompanies each physical
-    prefix."""
     if multimodal_inputs is None:
         return None
-    if len(multimodal_inputs) != len(layout.predictor_indices):
-        raise ValueError("multimodal inputs must be response-aligned")
-
-    selected: list[dict[str, Any] | None] = []
-    for position in layout.canonical_response_positions:
-        item = multimodal_inputs[position]
-        # A logical-row image mask has the old [prefix, suffix] shape. Let the
-        # Bridge derive the physical mask from compact input_ids instead.
-        selected.append(
-            None if item is None else {key: value for key, value in item.items() if key != "image_input_mask"}
+    return [
+        (
+            {
+                key: value
+                for key, value in multimodal_inputs[component.canonical_sample].items()
+                if key != "image_input_mask"
+            }
+            if multimodal_inputs[component.canonical_sample] is not None
+            else None
         )
-    unsupported_keys = {"pixel_values_videos", "video_grid_thw", "video_input_mask", "audio_values"}
-    for item in selected:
-        if item is not None and unsupported_keys.intersection(item):
-            raise ValueError("the initial Prefix Share Qwen3-VL path supports images only")
-    return selected
+        for component in plan.components
+    ]

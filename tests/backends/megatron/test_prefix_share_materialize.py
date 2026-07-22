@@ -1,107 +1,69 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+from types import SimpleNamespace
+
 import torch
 
-from relax.backends.megatron.data import DataIterator
-from relax.backends.megatron.prefix_share import (
-    build_prefix_groups,
-    compact_prefix_shared_tokens,
-    select_prefix_shared_multimodal_inputs,
-)
-from relax.utils.utils import dict_to_tensordict
+from relax.backends.megatron.prefix_share import build_prefix_tree, select_multimodal_inputs
+from relax.utils.training.prefix_tree import build_prefix_paths
 
 
-def test_build_prefix_groups_is_stable_and_keeps_singletons() -> None:
-    hash_a = b"a" * 32
-    hash_b = b"b" * 32
-    groups = build_prefix_groups(
-        [hash_a, hash_b, hash_a],
-        total_lengths=[5, 6, 7],
-        response_lengths=[2, 2, 4],
-    )
-
-    assert [group.prefix_hash for group in groups] == [hash_a, hash_b]
-    assert groups[0].prefix_length == 3
-    assert groups[0].response_positions == (0, 2)
-    assert groups[0].suffix_lengths == (2, 4)
-    assert groups[1].response_positions == (1,)
-
-
-def test_build_prefix_groups_accepts_transfer_queue_hash_tensor() -> None:
-    hashes = torch.stack(
-        [
-            torch.full((32,), ord("a"), dtype=torch.uint8),
-            torch.full((32,), ord("a"), dtype=torch.uint8),
-        ]
-    )
-
-    groups = build_prefix_groups(hashes, total_lengths=[5, 6], response_lengths=[2, 3])
-
-    assert len(groups) == 1
-    assert groups[0].prefix_hash == b"a" * 32
-    assert groups[0].response_positions == (0, 1)
-
-
-def test_prefix_hash_tensor_stays_response_aligned_after_dynamic_reindex() -> None:
-    tensor_dict = dict_to_tensordict(
-        {
-            "sample_indices": [10, 11, 12],
-            "prefix_hash": [b"a" * 32, b"b" * 32, b"a" * 32],
-        },
-        batch_size=3,
-    )
-    rollout_data = {key: list(value) for key, value in tensor_dict.items()}
-    iterator = DataIterator(rollout_data, micro_batch_indices=[[2, 0], [1]])
-
-    batch = iterator.get_next(["sample_indices", "prefix_hash"])
-
-    assert [int(index) for index in batch["sample_indices"]] == [12, 10]
-    groups = build_prefix_groups(batch["prefix_hash"], total_lengths=[5, 5], response_lengths=[2, 2])
-    assert groups[0].response_positions == (0, 1)
-
-
-def test_compact_prefix_shared_tokens_builds_forest_and_predictors() -> None:
-    tokens = [
-        torch.tensor([10, 11, 12, 20, 21]),
-        torch.tensor([30, 31, 32, 33, 40, 41]),
-        torch.tensor([10, 11, 12, 50, 51, 52, 53]),
-    ]
-    groups = build_prefix_groups(
-        [b"a" * 32, b"b" * 32, b"a" * 32],
-        total_lengths=[5, 6, 7],
-        response_lengths=[2, 2, 4],
-    )
-
-    layout = compact_prefix_shared_tokens(tokens, groups)
-
-    assert layout.physical_tokens.tolist() == [10, 11, 12, 20, 21, 50, 51, 52, 53, 30, 31, 32, 33, 40, 41]
-    assert layout.group_ranges[0].prefix == (0, 3)
-    assert layout.group_ranges[0].suffixes == ((3, 5), (5, 9))
-    assert layout.group_ranges[1].prefix == (9, 13)
-    assert layout.predictor_indices[0].tolist() == [2, 3]
-    assert layout.predictor_indices[1].tolist() == [12, 13]
-    assert layout.predictor_indices[2].tolist() == [2, 5, 6, 7]
-    assert layout.canonical_response_positions == (0, 1)
-
-
-def test_select_prefix_shared_multimodal_inputs_uses_one_payload_per_group() -> None:
-    tokens = [torch.tensor([1, 2, 3]), torch.tensor([1, 2, 4]), torch.tensor([5, 6, 7])]
-    groups = build_prefix_groups(
-        [b"a" * 32, b"a" * 32, b"b" * 32],
-        total_lengths=[3, 3, 3],
-        response_lengths=[1, 1, 1],
-    )
-    layout = compact_prefix_shared_tokens(tokens, groups)
-    payloads = [
-        {"pixel_values": torch.tensor([[1.0]]), "image_input_mask": torch.tensor([[True, False, False]])},
-        {"pixel_values": torch.tensor([[1.0]]), "image_input_mask": torch.tensor([[True, False, False]])},
-        None,
+def _samples():
+    return [
+        SimpleNamespace(group_index=0, tokens=[1, 2, 3, 4]),
+        SimpleNamespace(group_index=0, tokens=[1, 2, 5, 6]),
+        SimpleNamespace(group_index=0, tokens=[1, 2, 5, 7]),
     ]
 
-    selected = select_prefix_shared_multimodal_inputs(payloads, layout)
 
-    assert selected is not None
-    assert selected[0] is not None
-    assert selected[1] is None
+def test_build_prefix_tree_preserves_nested_branches() -> None:
+    samples = _samples()
+    paths = build_prefix_paths(samples)
+    plan = build_prefix_tree(
+        [torch.tensor(sample.tokens) for sample in samples],
+        [torch.tensor(path) for path in paths],
+        total_lengths=[4, 4, 4],
+        response_lengths=[2, 2, 2],
+    )
+
+    assert plan.tokens.tolist() == [1, 2, 3, 4, 5, 6, 7]
+    assert plan.parents == (-1, 0, 1, 2, 1, 4, 4)
+    assert plan.subtree_ends == (7, 7, 4, 4, 7, 6, 7)
+    assert plan.multiplicities == (3, 3, 1, 1, 2, 1, 1)
+    assert [indices.tolist() for indices in plan.response_logit_indices] == [[1, 2], [1, 4], [1, 4]]
+    assert plan.components[0].shared_prefix_length == 2
+
+
+def test_select_multimodal_inputs_uses_one_payload_per_tree() -> None:
+    samples = _samples()
+    plan = build_prefix_tree(
+        [torch.tensor(sample.tokens) for sample in samples],
+        [torch.tensor(path) for path in build_prefix_paths(samples)],
+        total_lengths=[4, 4, 4],
+        response_lengths=[2, 2, 2],
+    )
+    inputs = [
+        {"pixel_values": torch.tensor([1.0]), "image_input_mask": torch.ones(4)},
+        {"pixel_values": torch.tensor([1.0])},
+        {"pixel_values": torch.tensor([1.0])},
+    ]
+
+    selected = select_multimodal_inputs(inputs, plan)
+
+    assert len(selected) == 1
     assert set(selected[0]) == {"pixel_values"}
-    torch.testing.assert_close(selected[0]["pixel_values"], torch.tensor([[1.0]]))
+
+
+def test_build_prefix_tree_handles_long_trajectories_iteratively() -> None:
+    tokens = list(range(4096))
+    samples = [SimpleNamespace(group_index=0, tokens=tokens)]
+
+    plan = build_prefix_tree(
+        [torch.tensor(tokens)],
+        [torch.tensor(build_prefix_paths(samples)[0])],
+        total_lengths=[len(tokens)],
+        response_lengths=[1],
+    )
+
+    assert plan.physical_token_count == len(tokens)
+    assert plan.subtree_ends[0] == len(tokens)

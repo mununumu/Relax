@@ -357,19 +357,18 @@ def get_model_provider_func(
 
         original_provide = provider.provide
 
-        def provide_with_cp_probe(*p_args, **p_kwargs):
+        def provide_with_relax_patches(*p_args, **p_kwargs):
             model = original_provide(*p_args, **p_kwargs)
             _maybe_mark_unsplit_forward(args, model)
             install_conditional_branch_sync(args, model)
+            _install_cp_probe(model)
             if getattr(args, "train_prefix_share", False):
-                from relax.backends.megatron.prefix_share.qwen3_vl import install_qwen3_vl_prefix_share
+                from relax.backends.megatron.prefix_share import install_prefix_model
 
-                install_qwen3_vl_prefix_share(args, model)
-            else:
-                _install_cp_probe(model)
+                install_prefix_model(args, model)
             return model
 
-        return provide_with_cp_probe
+        return provide_with_relax_patches
 
     def model_provider(pre_process: bool = True, post_process: bool = True, vp_stage: int | None = None) -> GPTModel:
         """Builds the model.

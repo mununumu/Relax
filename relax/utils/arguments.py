@@ -2455,49 +2455,6 @@ def _validate_agentic_rollout_args(args) -> None:
         raise ValueError("--agentic-eval-prepare-pool-size must be > 0.")
 
 
-def _validate_train_prefix_share_args(args, *, is_sft: bool) -> None:
-    if not getattr(args, "train_prefix_share", False):
-        return
-
-    unsupported = []
-    if is_sft:
-        unsupported.append("SFT")
-    if not getattr(args, "colocate", False):
-        unsupported.append("non-colocate execution")
-    if getattr(args, "fully_async", False):
-        unsupported.append("fully-async execution")
-    if getattr(args, "hybrid", False):
-        unsupported.append("hybrid execution")
-    if getattr(args, "partial_rollout", False):
-        unsupported.append("partial rollout")
-    if getattr(args, "megatron_to_hf_mode", None) != "bridge":
-        unsupported.append("non-Bridge Megatron models")
-    if getattr(args, "qkv_format", None) != "thd":
-        unsupported.append("non-THD QKV layout")
-    if not getattr(args, "use_dynamic_batch_size", False):
-        unsupported.append("static batching")
-    if getattr(args, "dynamic_context_parallel", False) or getattr(args, "allgather_cp", False):
-        unsupported.append("dynamic/all-gather context parallelism")
-    if getattr(args, "enable_mtp_training", False):
-        unsupported.append("MTP")
-    if getattr(args, "use_opd", False):
-        unsupported.append("OPD")
-    if getattr(args, "use_rollout_routing_replay", False):
-        unsupported.append("routing replay")
-    if unsupported:
-        raise ValueError("--train-prefix-share phase one does not support: " + ", ".join(unsupported))
-
-    multimodal_keys = getattr(args, "multimodal_keys", None)
-    if not isinstance(multimodal_keys, dict) or set(multimodal_keys) != {"image"}:
-        raise ValueError("--train-prefix-share phase one requires image-only --multimodal-keys")
-
-    if getattr(args, "train_prefix_share_attention_backend", None) == "magi":
-        import importlib.util
-
-        if importlib.util.find_spec("magi_attention") is None:
-            raise RuntimeError("MagiAttention is not installed; select flex or install the qualified Magi package")
-
-
 def slime_validate_args(args):
     # Backward compatibility: old scripts may pass --enable-gloo-process-groups
     if not hasattr(args, "use_gloo_process_groups"):
@@ -2561,7 +2518,6 @@ def slime_validate_args(args):
     _normalize_sft_max_in_flight_steps(args, is_sft)
     _normalize_sft_tq_timeout(args, is_sft)
     _validate_agentic_rollout_args(args)
-    _validate_train_prefix_share_args(args, is_sft=is_sft)
 
     if not is_sft and args.partial_rollout and args.use_rollout_routing_replay:
         raise ValueError(
