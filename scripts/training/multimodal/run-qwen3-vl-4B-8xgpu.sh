@@ -126,9 +126,14 @@ MISC_ARGS=(
 PREFIX_SHARE_ARGS=()
 if [ "${TRAIN_PREFIX_SHARE:-0}" = "1" ]; then
    prefix_share_backend="${TRAIN_PREFIX_SHARE_ATTENTION_BACKEND:-flex}"
+   prefix_share_run_id="${PREFIX_SHARE_RUN_ID:-qwen3-vl-4b-${now}}"
+   prefix_share_results_dir="${PREFIX_SHARE_RESULTS_DIR:-${SCRIPT_DIR}/../../../results/prefix_share}"
+   prefix_share_stats_path="${prefix_share_results_dir}/${prefix_share_run_id}/prefix_share_stats.json"
+   mkdir -p "$(dirname -- "${prefix_share_stats_path}")"
    PREFIX_SHARE_ARGS=(
       --train-prefix-share
       --train-prefix-share-attention-backend "${prefix_share_backend}"
+      --train-env-vars "{\"RELAX_PREFIX_SHARE_STATS_PATH\":\"${prefix_share_stats_path}\",\"RELAX_PREFIX_SHARE_RUN_ID\":\"${prefix_share_run_id}\"}"
    )
 fi
 

@@ -37,6 +37,12 @@ from .checkpoint import load_checkpoint, save_checkpoint
 from .data import DataIterator, get_batch
 from .loss import loss_function
 from .model_provider import get_model_provider_func, wrap_model_provider_with_freeze
+from .prefix_share.stats import (
+    PrefixShareMicrobatchStats,
+    build_prefix_share_microbatch_stats,
+    is_prefix_share_stats_rank,
+    record_prefix_share_step,
+)
 
 
 logger = get_logger(__name__)
@@ -637,6 +643,7 @@ def train_one_step(
     args: Namespace,
     rollout_id: int,
     step_id: int,
+    accumulated_step_id: int,
     data_iterator: Sequence[DataIterator],
     model: Sequence[DDP],
     optimizer: MegatronOptimizer,
@@ -652,6 +659,7 @@ def train_one_step(
         args (Namespace): Runtime arguments.
         rollout_id (int): Rollout identifier.
         step_id (int): Step index within the current rollout.
+        accumulated_step_id (int): Run-level optimizer step used by training metrics.
         data_iterator (Sequence[DataIterator]): Iterable(s) yielding training batches.
         model (Sequence[DDP]): Sequence of DDP-wrapped model chunks.
         optimizer (MegatronOptimizer): Optimizer instance.
@@ -663,6 +671,9 @@ def train_one_step(
         and gradient norm for logging.
     """
     args = get_args()
+    role = getattr(model[0], "role", "actor")
+    prefix_share_stats_rank = is_prefix_share_stats_rank(args, role)
+    prefix_share_microbatches: list[PrefixShareMicrobatchStats] = []
 
     # Set grad to zero.
     for model_chunk in model:
@@ -725,6 +736,13 @@ def train_one_step(
                 args.qkv_format,
                 args.allgather_cp,
                 is_vl_model,
+            )
+        if prefix_share_stats_rank and mpu.get_virtual_pipeline_model_parallel_rank() in (None, 0):
+            prefix_share_microbatches.append(
+                build_prefix_share_microbatch_stats(
+                    batch["packed_seq_params"].prefix_tree_metadata.plan,
+                    is_dummy=batch.get("__is_dummy__", False),
+                )
             )
         if args.ci_test and args.enable_mtp_training:
             main_loss_has_tokens = main_loss_has_tokens or _main_loss_has_tokens(batch)
@@ -901,6 +919,16 @@ def train_one_step(
         model_chunk.zero_grad_buffer()
     optimizer.zero_grad()
 
+    if prefix_share_stats_rank:
+        record_prefix_share_step(
+            args,
+            prefix_share_microbatches,
+            step=accumulated_step_id,
+            rollout_id=rollout_id,
+            step_in_rollout=step_id,
+            flush=accumulated_step_id + 1 == args.train_iters,
+        )
+
     if mpu.is_pipeline_last_stage(ignore_virtual=True):
         # Average loss across microbatches.
         keys = losses_reduced[0]["keys"]
@@ -1050,12 +1078,14 @@ def train(
     # Run training iterations till done.
     for step_id in range(num_steps_per_rollout):
         step_data_iterator = [data_iterator[step_id]] if use_step_iterators else data_iterator
+        accumulated_step_id = rollout_id * num_steps_per_rollout + step_id
         # Run training step.
         with timer(f"train_micro_batch_{step_id}", keep=False):
             loss_dict, grad_norm = train_one_step(
                 args,
                 rollout_id,
                 step_id,
+                accumulated_step_id,
                 step_data_iterator,
                 model,
                 optimizer,
@@ -1101,7 +1131,6 @@ def train(
             and mpu.get_tensor_model_parallel_rank() == 0
             and mpu.get_pipeline_model_parallel_rank() == mpu.get_pipeline_model_parallel_world_size() - 1
         ):
-            accumulated_step_id = rollout_id * num_steps_per_rollout + step_id
             role = getattr(model[0], "role", "actor")
             role_tag = "" if role == "actor" else f"{role}-"
             log_dict = {
