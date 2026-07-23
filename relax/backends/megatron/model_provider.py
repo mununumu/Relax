@@ -210,6 +210,21 @@ def _install_cp_probe(model: torch.nn.Module) -> None:
     )
 
 
+def _apply_relax_patches(
+    args: argparse.Namespace,
+    model: torch.nn.Module,
+    role: Literal["actor", "critic"],
+) -> torch.nn.Module:
+    _maybe_mark_unsplit_forward(args, model)
+    install_conditional_branch_sync(args, model)
+    _install_cp_probe(model)
+    if getattr(args, "train_prefix_share", False):
+        from relax.backends.megatron.prefix_share import install_prefix_model
+
+        install_prefix_model(args, model, role)
+    return model
+
+
 def get_model_provider_func(
     args: argparse.Namespace,
     role: Literal["actor", "critic"] = "actor",
@@ -232,10 +247,7 @@ def get_model_provider_func(
                 model.output_layer = LinearForLastLayer(
                     input_size=model.config.hidden_size, output_size=1, config=model.config
                 )
-            _maybe_mark_unsplit_forward(args, model)
-            install_conditional_branch_sync(args, model)
-            _install_cp_probe(model)
-            return model
+            return _apply_relax_patches(args, model, role)
 
         return wrapped_model_provider
 
@@ -359,14 +371,7 @@ def get_model_provider_func(
 
         def provide_with_relax_patches(*p_args, **p_kwargs):
             model = original_provide(*p_args, **p_kwargs)
-            _maybe_mark_unsplit_forward(args, model)
-            install_conditional_branch_sync(args, model)
-            _install_cp_probe(model)
-            if getattr(args, "train_prefix_share", False):
-                from relax.backends.megatron.prefix_share import install_prefix_model
-
-                install_prefix_model(args, model)
-            return model
+            return _apply_relax_patches(args, model, role)
 
         return provide_with_relax_patches
 
@@ -475,10 +480,7 @@ def get_model_provider_func(
         if post_process and role == "critic":
             model.output_layer = LinearForLastLayer(input_size=config.hidden_size, output_size=1, config=config)
 
-        _maybe_mark_unsplit_forward(args, model)
-        install_conditional_branch_sync(args, model)
-        _install_cp_probe(model)
-        return model
+        return _apply_relax_patches(args, model, role)
 
     return model_provider
 

@@ -108,7 +108,7 @@ def select_multimodal_inputs(
             {
                 key: value
                 for key, value in multimodal_inputs[component.canonical_sample].items()
-                if key != "image_input_mask"
+                if key not in ("image_input_mask", "video_input_mask")
             }
             if multimodal_inputs[component.canonical_sample] is not None
             else None

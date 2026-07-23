@@ -43,7 +43,11 @@ def test_select_multimodal_inputs_uses_one_payload_per_tree() -> None:
         response_lengths=[2, 2, 2],
     )
     inputs = [
-        {"pixel_values": torch.tensor([1.0]), "image_input_mask": torch.ones(4)},
+        {
+            "pixel_values": torch.tensor([1.0]),
+            "image_input_mask": torch.ones(4),
+            "video_input_mask": torch.ones(4),
+        },
         {"pixel_values": torch.tensor([1.0])},
         {"pixel_values": torch.tensor([1.0])},
     ]

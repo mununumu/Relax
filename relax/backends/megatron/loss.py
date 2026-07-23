@@ -806,20 +806,32 @@ def policy_loss_function(
     max_seq_lens = batch.get("max_seq_lens", None)
     padded_total_lengths = batch.get("padded_total_lengths", None)
 
-    _, log_probs_and_entropy = get_log_probs_and_entropy(
-        logits,
-        args=args,
-        unconcat_tokens=batch["unconcat_tokens"],
-        total_lengths=total_lengths,
-        response_lengths=response_lengths,
-        with_entropy=True,
-        gather_topk_token_ids=resolve_opd_gather_topk_token_ids(args, batch),
-        max_seq_lens=max_seq_lens,
-        padded_total_lengths=padded_total_lengths,
-        dynamic_cp_size=batch.get("dynamic_cp_size", None),
-        dynamic_cp_rank=batch.get("dynamic_cp_rank", None),
-        response_logit_indices=batch.get("response_logit_indices"),
-    )
+    prefix_tree_execution = batch.get("prefix_tree_execution")
+    if prefix_tree_execution is not None:
+        from .prefix_share.recovery import get_distributed_log_probs_and_entropy
+
+        log_probs_and_entropy = get_distributed_log_probs_and_entropy(
+            logits,
+            args=args,
+            batch=batch,
+            execution=prefix_tree_execution,
+            with_entropy=True,
+        )
+    else:
+        _, log_probs_and_entropy = get_log_probs_and_entropy(
+            logits,
+            args=args,
+            unconcat_tokens=batch["unconcat_tokens"],
+            total_lengths=total_lengths,
+            response_lengths=response_lengths,
+            with_entropy=True,
+            gather_topk_token_ids=resolve_opd_gather_topk_token_ids(args, batch),
+            max_seq_lens=max_seq_lens,
+            padded_total_lengths=padded_total_lengths,
+            dynamic_cp_size=batch.get("dynamic_cp_size", None),
+            dynamic_cp_rank=batch.get("dynamic_cp_rank", None),
+            response_logit_indices=batch.get("response_logit_indices"),
+        )
 
     log_probs = log_probs_and_entropy["log_probs"]
     if true_on_policy:
@@ -1093,17 +1105,29 @@ def value_loss_function(
     """
     old_values = torch.cat(batch["values"], dim=0)
 
-    _, values = get_values(
-        logits,
-        args=args,
-        unconcat_tokens=batch["unconcat_tokens"],
-        total_lengths=batch["total_lengths"],
-        response_lengths=batch["response_lengths"],
-        max_seq_lens=batch.get("max_seq_lens", None),
-        padded_total_lengths=batch.get("padded_total_lengths", None),
-        response_logit_indices=batch.get("response_logit_indices"),
-    )
-    values = torch.cat([value.flatten() for value in values["values"]], dim=0)
+    prefix_tree_execution = batch.get("prefix_tree_execution")
+    if prefix_tree_execution is not None:
+        from .prefix_share.recovery import get_distributed_values
+
+        values = get_distributed_values(
+            logits,
+            args=args,
+            batch=batch,
+            execution=prefix_tree_execution,
+        )
+    else:
+        _, result = get_values(
+            logits,
+            args=args,
+            unconcat_tokens=batch["unconcat_tokens"],
+            total_lengths=batch["total_lengths"],
+            response_lengths=batch["response_lengths"],
+            max_seq_lens=batch.get("max_seq_lens", None),
+            padded_total_lengths=batch.get("padded_total_lengths", None),
+            response_logit_indices=batch.get("response_logit_indices"),
+        )
+        values = result["values"]
+    values = torch.cat([value.flatten() for value in values], dim=0)
 
     returns = torch.cat(batch["returns"], dim=0)
 

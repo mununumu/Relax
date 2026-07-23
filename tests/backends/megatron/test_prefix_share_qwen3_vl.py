@@ -33,7 +33,7 @@ def test_position_ids_follow_tree_depth() -> None:
     metadata = _metadata()
     linear = torch.arange(8).view(1, 1, 8).expand(3, -1, -1).clone()
 
-    positions = build_position_ids(linear, metadata)
+    positions = build_position_ids(linear, metadata.plan)
 
     assert positions[:, 0, :7].tolist() == [[0, 1, 2, 3, 2, 3, 3]] * 3
     assert torch.count_nonzero(positions[:, :, 7:]) == 0

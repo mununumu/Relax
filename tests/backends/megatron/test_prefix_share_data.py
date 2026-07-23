@@ -38,7 +38,6 @@ def test_get_batch_materializes_prefix_tree() -> None:
         patch("relax.backends.megatron.data.get_args", return_value=args),
         patch("relax.backends.megatron.data.mpu.get_context_parallel_world_size", return_value=1),
         patch("relax.backends.megatron.data.mpu.get_context_parallel_rank", return_value=0),
-        patch("relax.backends.megatron.data.mpu.get_context_parallel_group", return_value=None),
         patch("relax.backends.megatron.data.mpu.get_tensor_model_parallel_world_size", return_value=2),
     ):
         batch = get_batch(

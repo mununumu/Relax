@@ -37,12 +37,6 @@ from .checkpoint import load_checkpoint, save_checkpoint
 from .data import DataIterator, get_batch
 from .loss import loss_function
 from .model_provider import get_model_provider_func, wrap_model_provider_with_freeze
-from .prefix_share.stats import (
-    PrefixShareMicrobatchStats,
-    build_prefix_share_microbatch_stats,
-    is_prefix_share_stats_rank,
-    record_prefix_share_step,
-)
 
 
 logger = get_logger(__name__)
@@ -531,6 +525,7 @@ def forward_only(
         if _orig_cp_group is not None:
             inner.pg_collection.cp = _orig_cp_group
 
+        prefix_tree_execution = getattr(forward_packed_seq_params, "prefix_tree_execution", None)
         f_partial = partial(
             f,
             args=args,
@@ -544,6 +539,7 @@ def forward_only(
             dynamic_cp_size=batch.get("dynamic_cp_size", None),
             dynamic_cp_rank=batch.get("dynamic_cp_rank", None),
             response_logit_indices=batch.get("response_logit_indices"),
+            prefix_tree_execution=prefix_tree_execution,
         )
 
         if getattr(args, "dynamic_context_parallel", False):
@@ -672,8 +668,13 @@ def train_one_step(
     """
     args = get_args()
     role = getattr(model[0], "role", "actor")
-    prefix_share_stats_rank = is_prefix_share_stats_rank(args, role)
-    prefix_share_microbatches: list[PrefixShareMicrobatchStats] = []
+    prefix_share_stats = None
+    prefix_share_stats_rank = False
+    if getattr(args, "train_prefix_share", False) and os.environ.get("RELAX_PREFIX_SHARE_STATS_PATH"):
+        from .prefix_share import stats as prefix_share_stats
+
+        prefix_share_stats_rank = prefix_share_stats.is_prefix_share_stats_rank(args, role)
+    prefix_share_microbatches = []
 
     # Set grad to zero.
     for model_chunk in model:
@@ -739,7 +740,7 @@ def train_one_step(
             )
         if prefix_share_stats_rank and mpu.get_virtual_pipeline_model_parallel_rank() in (None, 0):
             prefix_share_microbatches.append(
-                build_prefix_share_microbatch_stats(
+                prefix_share_stats.build_prefix_share_microbatch_stats(
                     batch["packed_seq_params"].prefix_tree_metadata.plan,
                     is_dummy=batch.get("__is_dummy__", False),
                 )
@@ -818,6 +819,9 @@ def train_one_step(
                     output_tensor = model(**forward_kwargs)
             else:
                 output_tensor = model(**forward_kwargs)
+            prefix_tree_execution = getattr(forward_kwargs["packed_seq_params"], "prefix_tree_execution", None)
+            if prefix_tree_execution is not None:
+                batch["prefix_tree_execution"] = prefix_tree_execution
 
         if os.environ.get("ENABLE_ROUTING_REPLAY", "0") == "1":
             os.environ["ROUTING_REPLAY_STAGE"] = old_stage
@@ -920,7 +924,7 @@ def train_one_step(
     optimizer.zero_grad()
 
     if prefix_share_stats_rank:
-        record_prefix_share_step(
+        prefix_share_stats.record_prefix_share_step(
             args,
             prefix_share_microbatches,
             step=accumulated_step_id,

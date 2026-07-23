@@ -63,6 +63,9 @@ PERF_ARGS=(
    --expert-model-parallel-size 1
    --expert-tensor-parallel-size 1
 
+   --train-prefix-share
+   --train-prefix-share-attention-backend magi
+
    --recompute-granularity full
    --recompute-method uniform
    --recompute-num-layers 1
@@ -123,20 +126,6 @@ MISC_ARGS=(
    --attention-backend flash
 )
 
-PREFIX_SHARE_ARGS=()
-if [ "${TRAIN_PREFIX_SHARE:-0}" = "1" ]; then
-   prefix_share_backend="${TRAIN_PREFIX_SHARE_ATTENTION_BACKEND:-flex}"
-   prefix_share_run_id="${PREFIX_SHARE_RUN_ID:-qwen3-vl-4b-${now}}"
-   prefix_share_results_dir="${PREFIX_SHARE_RESULTS_DIR:-${SCRIPT_DIR}/../../../results/prefix_share}"
-   prefix_share_stats_path="${prefix_share_results_dir}/${prefix_share_run_id}/prefix_share_stats.json"
-   mkdir -p "$(dirname -- "${prefix_share_stats_path}")"
-   PREFIX_SHARE_ARGS=(
-      --train-prefix-share
-      --train-prefix-share-attention-backend "${prefix_share_backend}"
-      --train-env-vars "{\"RELAX_PREFIX_SHARE_STATS_PATH\":\"${prefix_share_stats_path}\",\"RELAX_PREFIX_SHARE_RUN_ID\":\"${prefix_share_run_id}\"}"
-   )
-fi
-
 mkdir -p log
 ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://127.0.0.1:8265" \
    ${WORKING_DIR:+--working-dir "${WORKING_DIR}"} \
@@ -155,5 +144,4 @@ ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://127.0.0.1:8265" \
    "${WANDB_ARGS[@]}" \
    "${PERF_ARGS[@]}" \
    "${SGLANG_ARGS[@]}" \
-   "${MISC_ARGS[@]}" \
-   "${PREFIX_SHARE_ARGS[@]}"  2>&1 | tee log/qwen3-vl-4b-GRPO-gpu8-${now}.log
+   "${MISC_ARGS[@]}"  2>&1 | tee log/qwen3-vl-4b-GRPO-gpu8-${now}.log

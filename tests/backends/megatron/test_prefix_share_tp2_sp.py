@@ -96,7 +96,6 @@ def _run_tp2_sp_probe(rank: int, world_size: int, port: int, backend_name: str) 
             plan,
             padded_token_count=padded_token_count,
             device=torch.device("cuda", rank),
-            process_group=cp_group,
         )
         metadata = PrefixTreeMetadata(plan=plan, attention=attention_metadata)
         packed_seq_params = PackedSeqParams(qkv_format="thd")

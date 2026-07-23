@@ -1,11 +1,13 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-"""Attention backends for a physical prefix forest."""
+"""Attention backends and distributed execution for a physical prefix
+forest."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, Protocol
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Protocol
 
 import torch
 import torch.distributed as dist
@@ -15,6 +17,11 @@ from torch.nn.attention.flex_attention import create_block_mask, flex_attention
 from .types import FlexAttentionMetadata, MagiAttentionMetadata, PrefixTreeMetadata, PrefixTreePlan
 
 
+if TYPE_CHECKING:
+    from magi_attention.dist_attn_runtime_mgr import DistAttnRuntimeKey
+    from megatron.core.packed_seq_params import PackedSeqParams
+
+
 class PrefixAttentionBackend(Protocol):
     def build_metadata(
         self,
@@ -22,7 +29,6 @@ class PrefixAttentionBackend(Protocol):
         *,
         padded_token_count: int,
         device: torch.device,
-        process_group: dist.ProcessGroup | None,
     ) -> FlexAttentionMetadata | MagiAttentionMetadata: ...
 
     def forward(
@@ -30,7 +36,7 @@ class PrefixAttentionBackend(Protocol):
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
-        metadata: FlexAttentionMetadata | MagiAttentionMetadata,
+        metadata: Any,
         softmax_scale: float | None,
     ) -> torch.Tensor: ...
 
@@ -65,16 +71,14 @@ def _flex_forward(
 _compiled_flex_forward: Callable[..., torch.Tensor] = torch.compile(_flex_forward, dynamic=True)
 
 
-class FlexPrefixAttention:
+class FlexPrefixBackend:
     def build_metadata(
         self,
         plan: PrefixTreePlan,
         *,
         padded_token_count: int,
         device: torch.device,
-        process_group: dist.ProcessGroup | None,
     ) -> FlexAttentionMetadata:
-        del process_group
         component_ids, subtree_ends = _tree_tensors(plan, padded_token_count, device)
 
         def tree_mask(_batch, _head, query_index, key_index):
@@ -140,35 +144,29 @@ def _tree_segments(plan: PrefixTreePlan) -> list[tuple[tuple[int, int], tuple[in
     return segments
 
 
-class MagiPrefixAttention:
+def _magi_ranges(plan: PrefixTreePlan) -> list[tuple[tuple[int, int], tuple[int, int], int]]:
+    segments = _tree_segments(plan)
+    ranges = []
+    for query_range, ancestors in segments:
+        ranges.extend((query_range, segments[ancestor][0], 0) for ancestor in ancestors)
+        ranges.append((query_range, query_range, 1))
+    return ranges
+
+
+class MagiPrefixBackend:
     def build_metadata(
         self,
         plan: PrefixTreePlan,
         *,
         padded_token_count: int,
         device: torch.device,
-        process_group: dist.ProcessGroup | None,
     ) -> MagiAttentionMetadata:
-        del process_group
-        q_ranges = []
-        k_ranges = []
-        attention_types = []
-        segments = _tree_segments(plan)
-        for query_range, ancestors in segments:
-            for ancestor in ancestors:
-                q_ranges.append(query_range)
-                k_ranges.append(segments[ancestor][0])
-                attention_types.append(0)
-            q_ranges.append(query_range)
-            k_ranges.append(query_range)
-            attention_types.append(1)
-
+        ranges = _magi_ranges(plan)
         if padded_token_count > plan.physical_token_count:
             padding = (plan.physical_token_count, padded_token_count)
-            q_ranges.append(padding)
-            k_ranges.append(padding)
-            attention_types.append(1)
+            ranges.append((padding, padding, 1))
 
+        q_ranges, k_ranges, attention_types = zip(*ranges, strict=True)
         return MagiAttentionMetadata(
             q_ranges=torch.tensor(q_ranges, dtype=torch.int32, device=device),
             k_ranges=torch.tensor(k_ranges, dtype=torch.int32, device=device),
@@ -199,8 +197,107 @@ class MagiPrefixAttention:
         return output
 
 
+class _ScaleGradient(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx: Any, tensor: torch.Tensor, scale: float) -> torch.Tensor:
+        ctx.scale = scale
+        return tensor
+
+    @staticmethod
+    def backward(ctx: Any, grad: torch.Tensor) -> tuple[torch.Tensor, None]:
+        return grad * ctx.scale, None
+
+
+@dataclass(slots=True)
+class MagiPrefixExecution:
+    """Per-forward distributed layout for one physical prefix forest."""
+
+    plan: PrefixTreePlan
+    key: DistAttnRuntimeKey
+    local_physical_ids: torch.Tensor
+
+    @classmethod
+    def create(
+        cls,
+        plan: PrefixTreePlan,
+        *,
+        cp_group: dist.ProcessGroup,
+        num_heads_q: int,
+        num_heads_kv: int,
+        head_dim: int,
+    ) -> MagiPrefixExecution:
+        from magi_attention.api import AttnRanges, dispatch, magi_attn_flex_key
+        from magi_attention.config import DispatchConfig, DistAttnConfig
+
+        ranges = _magi_ranges(plan)
+        key = magi_attn_flex_key(
+            q_ranges=AttnRanges.from_ranges([query_range for query_range, _, _ in ranges]),
+            k_ranges=AttnRanges.from_ranges([key_range for _, key_range, _ in ranges]),
+            attn_mask_type=["full" if attention_type == 0 else "causal" for _, _, attention_type in ranges],
+            total_seqlen_q=plan.physical_token_count,
+            total_seqlen_k=plan.physical_token_count,
+            num_heads_q=num_heads_q,
+            num_heads_kv=num_heads_kv,
+            head_dim=head_dim,
+            pad_size=0,
+            cp_group_or_mesh=cp_group,
+            dist_attn_config=DistAttnConfig(dispatch_config=DispatchConfig(chunk_size=128)),
+        )
+        local_physical_ids = dispatch(
+            torch.arange(
+                plan.physical_token_count,
+                dtype=torch.long,
+                device=plan.tokens.device,
+            ),
+            key,
+            pad_value=plan.physical_token_count,
+        )
+        return cls(plan=plan, key=key, local_physical_ids=local_physical_ids)
+
+    def bind_packed_seq_params(self, packed_seq_params: PackedSeqParams) -> None:
+        total_seqlen = self.key.total_seqlen_q
+        cu_seqlens = torch.tensor(
+            [0, total_seqlen],
+            dtype=torch.int32,
+            device=self.plan.tokens.device,
+        )
+        packed_seq_params.cu_seqlens_q = cu_seqlens
+        packed_seq_params.cu_seqlens_kv = cu_seqlens
+        packed_seq_params.cu_seqlens_q_padded = cu_seqlens
+        packed_seq_params.cu_seqlens_kv_padded = cu_seqlens
+        packed_seq_params.max_seqlen_q = total_seqlen
+        packed_seq_params.max_seqlen_kv = total_seqlen
+        packed_seq_params.prefix_tree_execution = self
+
+    def dispatch_replicated(self, tensor: torch.Tensor, pad_value: float = 0.0) -> torch.Tensor:
+        from magi_attention.api import dispatch
+
+        local = dispatch(tensor, self.key, pad_value=pad_value)
+        if local.requires_grad:
+            local = _ScaleGradient.apply(local, 1.0 / dist.get_world_size(self.key.cp_group))
+        return local
+
+    def attention(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        softmax_scale: float | None,
+    ) -> torch.Tensor:
+        from magi_attention.api import calc_attn
+
+        output, _ = calc_attn(
+            query.contiguous(),
+            key.contiguous(),
+            value.contiguous(),
+            self.key,
+            softmax_scale=softmax_scale,
+        )
+        return output
+
+
 def get_prefix_attention_backend(name: str) -> PrefixAttentionBackend:
-    return {"flex": FlexPrefixAttention, "magi": MagiPrefixAttention}[name]()
+    return {"flex": FlexPrefixBackend, "magi": MagiPrefixBackend}[name]()
 
 
 def build_prefix_metadata(
@@ -209,13 +306,11 @@ def build_prefix_metadata(
     backend_name: str,
     padded_token_count: int,
     device: torch.device,
-    process_group: dist.ProcessGroup | None,
 ) -> PrefixTreeMetadata:
     attention = get_prefix_attention_backend(backend_name).build_metadata(
         plan,
         padded_token_count=padded_token_count,
         device=device,
-        process_group=process_group,
     )
     return PrefixTreeMetadata(plan=plan, attention=attention)
 
@@ -223,7 +318,11 @@ def build_prefix_metadata(
 class PrefixTreeCoreAttention(nn.Module):
     """Core-attention replacement; TP/SP projections remain Megatron-owned."""
 
-    def __init__(self, backend: PrefixAttentionBackend, softmax_scale: float | None = None) -> None:
+    def __init__(
+        self,
+        backend: PrefixAttentionBackend,
+        softmax_scale: float | None = None,
+    ) -> None:
         super().__init__()
         self.backend = backend
         self.softmax_scale = softmax_scale
@@ -254,4 +353,7 @@ class PrefixTreeCoreAttention(nn.Module):
     ) -> torch.Tensor:
         del attention_mask
         metadata: PrefixTreeMetadata = packed_seq_params.prefix_tree_metadata
+        execution = getattr(packed_seq_params, "prefix_tree_execution", None)
+        if execution is not None:
+            return execution.attention(query, key, value, self.softmax_scale)
         return self.backend.forward(query, key, value, metadata.attention, self.softmax_scale)

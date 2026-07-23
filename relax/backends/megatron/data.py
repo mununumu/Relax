@@ -397,9 +397,11 @@ def get_batch(
                 vlm_packed_seq_params.local_cp_size = cp_size
                 vlm_packed_seq_params.cp_group = cp_group
             batch["vlm_packed_seq_params"] = vlm_packed_seq_params
-            # Per-sample tp*cp*2-aligned lengths consumed by loss helpers so
-            # their per-sample chunking matches bridge's preprocess_packed_seqs.
-            batch["padded_total_lengths"] = seqlens_padded.tolist()
+            # Loss fields remain logical responses even when Prefix Share packs
+            # them into one physical forest for model execution.
+            batch["padded_total_lengths"] = [
+                (length + align_size - 1) // align_size * align_size for length in batch["total_lengths"]
+            ]
 
         if allgather_cp:
             # DSA mode: concatenate all sequences first, then slice once with CP.
@@ -472,22 +474,24 @@ def get_batch(
     if prefix_share_enabled:
         from relax.backends.megatron.prefix_share.attention import build_prefix_metadata
 
-        packed_seq_params.prefix_tree_metadata = build_prefix_metadata(
+        prefix_tree_metadata = build_prefix_metadata(
             prefix_tree_plan,
             backend_name=get_args().train_prefix_share_attention_backend,
-            padded_token_count=tokens.size(1),
+            padded_token_count=prefix_tree_plan.physical_token_count if cp_size > 1 else tokens.size(1),
             device=tokens.device,
-            process_group=mpu.get_context_parallel_group(),
         )
+        packed_seq_params.prefix_tree_metadata = prefix_tree_metadata
+        if "vlm_packed_seq_params" in batch:
+            batch["vlm_packed_seq_params"].prefix_tree_metadata = prefix_tree_metadata
 
-    from relax.utils.sft_utils import align_loss_mask_for_sft
-
-    full_per_sample_loss_masks: list[torch.Tensor] = []
     if prefix_share_enabled:
         # Labels are computed by Relax's logical response loss. The model only
         # requires a shape-compatible placeholder for its labels=None forward.
         batch["full_loss_masks"] = torch.zeros_like(tokens, dtype=torch.int)
     else:
+        from relax.utils.sft_utils import align_loss_mask_for_sft
+
+        full_per_sample_loss_masks: list[torch.Tensor] = []
         loss_masks: list[torch.Tensor] = []
         per_sample_loss_masks: list[torch.Tensor] = []
         for loss_mask, total_length, response_length in zip(

@@ -68,9 +68,7 @@ def test_prefix_attention_matches_dense_tree(backend_name: str) -> None:
     reference_query, reference_key, reference_value = torch.split(reference_qkv, [4 * 128, 128, 128], dim=2)
     reference_query = reference_query.reshape(padded_token_count, 16, 128)
     backend = get_prefix_attention_backend(backend_name)
-    metadata = backend.build_metadata(
-        plan, padded_token_count=padded_token_count, device=query.device, process_group=None
-    )
+    metadata = backend.build_metadata(plan, padded_token_count=padded_token_count, device=query.device)
 
     actual = backend.forward(query, key, value, metadata, None)
     expected = _dense_reference(reference_query, reference_key, reference_value, plan, padded_token_count)
